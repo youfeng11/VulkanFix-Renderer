@@ -9,7 +9,8 @@ internal data class DriverCheck(
     val detail: String
 ) {
     val title: String get() = checkTitle(name)
-    val statusText: String get() = when (status) {
+    val cached: Boolean get() = detail.contains("; cached for this driver and probe revision")
+    val statusText: String get() = (if (cached) "缓存 · " else "") + when (status) {
         "PASS" -> if (evidence == "query") "支持" else "通过"
         "FAIL" -> if (evidence == "query") "未提供" else "异常"
         "WARN" -> if (detail.startsWith("repair-confirmed:")) "修复可用" else "需关注"
@@ -29,6 +30,7 @@ internal class DriverReport(raw: String) {
         }
     }.toList()
     val complete = rows.lastOrNull()?.evidence == "completion"
+    val elapsedMs = rows.lastOrNull { it.name == "post.elapsedMs" }?.detail?.toLongOrNull()
     val checks = rows.filter { it.evidence in listOf("functional", "error") && it.name != "core11.summary" }
     val failures = checks.filter { it.status == "FAIL" }
     val warnings = checks.filter { it.status == "WARN" }
@@ -46,6 +48,9 @@ private val checkTitles = mapOf(
     "probe" to "检测中止",
     "report" to "报告读取",
     "complete" to "检测结束",
+    "post.profile" to "检测范围",
+    "post.elapsedMs" to "检测耗时",
+    "diagnostics.full" to "完整驱动诊断",
     "VK_KHR_dynamic_rendering" to "动态渲染",
     "VK_KHR_push_descriptor" to "推送描述符",
     "VK_KHR_synchronization2" to "同步 2",
@@ -118,6 +123,7 @@ private val checkTitles = mapOf(
     "core11.storageBufferArraysStatic" to "存储缓冲区数组静态写回",
     "core11.negativeViewport" to "负高度视口",
     "core11.dynamicNegativeViewport" to "动态负高度视口",
+    "extendedDynamicState.negativeViewportWithCount" to "带数量的动态负高度视口",
     "core11.staticViewportPositionRead" to "静态视口位置读写",
     "core11.dynamicViewportPositionRead" to "动态视口位置读写",
     "core11.staticViewportGeometry" to "几何阶段静态视口",

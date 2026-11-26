@@ -40,6 +40,7 @@ class MainActivity : Activity() {
     private lateinit var nativeMode: Button
     private lateinit var startButton: Button
     private lateinit var copyButton: Button
+    private lateinit var profileButton: Button
     private lateinit var deviceName: TextView
     private lateinit var deviceApi: TextView
     private lateinit var resultState: TextView
@@ -53,6 +54,8 @@ class MainActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private val preferences by lazy { getSharedPreferences("driver_post", Context.MODE_PRIVATE) }
     private var selectedWrapper = true
+    private var selectedFull = false
+    private var fullRun = false
     private var worker: Messenger? = null
     private var workerPid = 0
     private var bound = false
@@ -99,7 +102,7 @@ class MainActivity : Activity() {
                     arg1 = if (wrapped) 1 else 0
                     arg2 = runId
                     replyTo = receiver
-                    data = Bundle().apply { putParcelable("surface", preview.holder.surface) }
+                    data = Bundle().apply { putParcelable("surface", preview.holder.surface); putBoolean("full",fullRun) }
                 })
             } catch (_: RemoteException) { fail("无法启动检测。") }
         }
@@ -117,6 +120,7 @@ class MainActivity : Activity() {
         nativeMode = findViewById(R.id.mode_native)
         startButton = findViewById(R.id.start_probe)
         copyButton = findViewById(R.id.copy_report)
+        profileButton = findViewById(R.id.profile_mode)
         deviceName = findViewById(R.id.device_name)
         deviceApi = findViewById(R.id.device_api)
         resultState = findViewById(R.id.result_state)
@@ -131,16 +135,26 @@ class MainActivity : Activity() {
         findViewById<View>(R.id.result_summary).background = rounded(color(R.color.panel_background), 16, color(R.color.panel_border))
         findViewById<View>(R.id.mode_switch).background = rounded(color(R.color.panel_border), 13)
         startButton.background = ripple(color(R.color.accent), 14)
+        profileButton.background = ripple(color(R.color.panel_background), 12)
         selectedWrapper = preferences.getBoolean("selected_wrapper", true)
+        selectedFull = preferences.getBoolean("selected_full", false)
+        profileButton.setOnClickListener {
+            AlertDialog.Builder(this).setTitle("检测范围")
+                .setSingleChoiceItems(arrayOf("快速检测", "完整诊断（重新测量驱动）"), if (selectedFull) 1 else 0) { dialog, choice ->
+                    selectedFull = choice == 1
+                    preferences.edit().putBoolean("selected_full",selectedFull).apply()
+                    dialog.dismiss(); renderReport()
+                }.setNegativeButton("取消",null).show()
+        }
         wrapperMode.setOnClickListener { selectMode(true) }
         nativeMode.setOnClickListener { selectMode(false) }
         startButton.setOnClickListener {
             if (running) fail("检测已停止，已保存收到的结果。") else startProbe()
         }
         copyButton.setOnClickListener {
-            val report = listOf(false, true).joinToString("\n") { useWrapper ->
-                "${if (useWrapper) "wrapper" else "native"}\n${rawReport(useWrapper)}"
-            }
+            val report = listOf(false,true).flatMap { full -> listOf(false,true).map { useWrapper ->
+                "${if (useWrapper) "wrapper" else "native"} ${if (full) "full" else "quick"}\n${rawReport(useWrapper,full)}"
+            } }.joinToString("\n")
             copyText(report)
         }
         renderReport()
@@ -153,9 +167,13 @@ class MainActivity : Activity() {
         renderReport()
     }
 
-    private fun rawReport(useWrapper: Boolean): String {
-        if (running && wrapped == useWrapper) return partialReport.toString()
-        return preferences.getString(if (useWrapper) "wrapper" else "native", "").orEmpty()
+    private fun reportKey(useWrapper: Boolean, full: Boolean) =
+        "${if (useWrapper) "wrapper" else "native"}_${if (full) "full" else "quick"}"
+
+    private fun rawReport(useWrapper: Boolean, full: Boolean = selectedFull): String {
+        if (running && wrapped == useWrapper && fullRun == full) return partialReport.toString()
+        val legacy = if (full) preferences.getString(if (useWrapper) "wrapper" else "native", "").orEmpty() else ""
+        return preferences.getString(reportKey(useWrapper,full),legacy).orEmpty()
     }
 
     private fun renderReport() {
@@ -170,8 +188,11 @@ class MainActivity : Activity() {
         nativeMode.isEnabled = !running
         wrapperMode.alpha = if (running) 0.55f else 1f
         nativeMode.alpha = wrapperMode.alpha
-        startButton.text = if (running) "停止检测" else if (report.rows.isEmpty()) "开始检测" else "重新检测"
-        copyButton.isEnabled = rawReport(false).isNotBlank() || rawReport(true).isNotBlank()
+        profileButton.isEnabled = !running
+        profileButton.alpha = if (running) 0.55f else 1f
+        profileButton.text = "${if (selectedFull) "完整诊断 · 重新测量驱动" else "快速检测"} ▾"
+        startButton.text = if (running) "停止检测" else if (selectedFull) "开始完整诊断" else if (report.rows.isEmpty()) "开始快速检测" else "重新快速检测"
+        copyButton.isEnabled = listOf(false,true).any { full -> listOf(false,true).any { rawReport(it,full).isNotBlank() } }
         copyButton.alpha = if (copyButton.isEnabled) 1f else 0.4f
         deviceName.text = report.deviceName.ifEmpty { Build.MODEL }
         deviceApi.text = if (report.apiVersion.isEmpty()) "" else "Vulkan ${report.apiVersion}"
@@ -183,16 +204,17 @@ class MainActivity : Activity() {
         } else if (report.rows.isEmpty()) {
             resultState.text = "尚未检测"
             resultTitle.text = "检查驱动兼容性"
-            resultDetail.text = "开始检测后，这里会显示执行结果。"
+            resultDetail.text = if (selectedFull) "重新执行全部驱动测量和兼容性检查，耗时较长。" else "执行基础读回、绘制与同步检查；详细驱动测量可选择完整诊断。"
         } else {
-            resultState.text = if (report.complete) "自检已完成" else "上次检测未完成"
+            resultState.text = if (report.complete) "上次${if (selectedFull) "完整诊断" else "快速检测"}已完成" else "上次检测未完成"
             resultTitle.text = when {
                 !report.complete -> "检测中断"
                 report.failures.isNotEmpty() -> "${report.failures.size} 项执行异常"
                 else -> "未发现执行异常"
             }
             if (report.failures.isNotEmpty()) resultTitle.setTextColor(color(R.color.result_fail))
-            resultDetail.text = "通过 ${report.passed.size} 项 · 兼容提示 ${report.warnings.size} 项 · 未测试 ${report.skipped.size} 项"
+            resultDetail.text = "通过 ${report.passed.size} 项 · 兼容提示 ${report.warnings.size} 项 · 未测试 ${report.skipped.size} 项" +
+                (report.elapsedMs?.let { " · 耗时 ${"%.1f".format(it / 1000.0)} 秒" } ?: "")
             addGroup("执行异常", report.failures, expanded = true)
             addGroup("兼容提示", report.warnings)
             addGroup("通过的检查", report.passed)
@@ -203,7 +225,7 @@ class MainActivity : Activity() {
     }
 
     private fun showProgress() {
-        resultState.text = "正在检测${if (wrapped) " VulkanFix" else "原生驱动"}"
+        resultState.text = "正在${if (fullRun) "完整诊断" else "快速检测"}${if (wrapped) " VulkanFix" else "原生驱动"}"
         resultTitle.text = if (completedRows == 0) "准备检测…" else "已返回 $completedRows 项结果"
         resultDetail.text = if (lastResult.isEmpty()) "正在连接检测服务…" else "最近完成 · ${checkTitle(lastResult)}"
         copyButton.isEnabled = partialReport.isNotEmpty() || rawReport(!wrapped).isNotBlank()
@@ -303,6 +325,7 @@ class MainActivity : Activity() {
         running = true
         runId++
         wrapped = selectedWrapper
+        fullRun = selectedFull
         partialReport.clear()
         completedRows = 0
         lastResult = ""
@@ -346,7 +369,7 @@ class MainActivity : Activity() {
 
     private fun finishWorker() {
         if (running && partialReport.isNotEmpty()) {
-            preferences.edit().putString(if (wrapped) "wrapper" else "native", partialReport.toString()).apply()
+            preferences.edit().putString(reportKey(wrapped,fullRun), partialReport.toString()).apply()
         }
         running = false
         waitingForSurface = false

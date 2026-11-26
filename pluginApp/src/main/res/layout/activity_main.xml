@@ -137,6 +137,13 @@
         </LinearLayout>
     </ScrollView>
 
+    <Button
+        android:id="@+id/profile_mode"
+        style="@style/Widget.VulkanFix.Button"
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:text="快速检测 ▾"
+        android:textColor="@color/text_secondary" />
     <ProgressBar
         android:id="@+id/probe_progress"
         style="?android:attr/progressBarStyleHorizontal"

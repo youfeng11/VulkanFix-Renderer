@@ -13,6 +13,7 @@ import android.os.RemoteException
 import android.view.Surface
 import androidx.annotation.Keep
 import org.json.JSONObject
+import java.io.File
 
 @Keep
 internal fun interface DriverPostProgress {
@@ -22,7 +23,7 @@ internal fun interface DriverPostProgress {
 @Keep
 internal object DriverPostNative {
     init { System.loadLibrary("vulkanfix_post") }
-    external fun run(library: String, surface: Surface?, progress: DriverPostProgress): String
+    external fun run(library: String, surface: Surface?, progress: DriverPostProgress, full: Boolean, cacheDirectory: String): String
 }
 
 // Private, disposable process: never load a probed ICD into the UI or game.
@@ -44,6 +45,7 @@ class DriverPostService : Service() {
                 val receiver = message.replyTo
                 val wrapped = message.arg1 == 1
                 val runId = message.arg2
+                val full = message.data.getBoolean("full", false)
                 @Suppress("DEPRECATION")
                 val surface = message.data.getParcelable<Surface>("surface")
                 try {
@@ -57,6 +59,8 @@ class DriverPostService : Service() {
                 Thread({
                     var failed = false
                     val report = try {
+                        val probeCache = File(cacheDir, "driver_probes")
+                        val directory = if (probeCache.isDirectory || probeCache.mkdirs()) probeCache.absolutePath else ""
                         DriverPostNative.run(
                             if (wrapped) "${applicationInfo.nativeLibraryDir}/libvulkanfix.so" else "libvulkan.so",
                             surface,
@@ -69,7 +73,7 @@ class DriverPostService : Service() {
                                 } catch (_: RemoteException) {
                                     Process.killProcess(Process.myPid())
                                 }
-                            }
+                            }, full, directory
                         )
                     } catch (error: Throwable) {
                         failed = true
