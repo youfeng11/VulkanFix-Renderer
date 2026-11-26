@@ -107,7 +107,7 @@ class PushDescriptorModule : public IVulkanLayerModule {
 
     bool is_device_native(VkDevice device) override;
 
-    bool on_queue_present(VkQueue queue, const VkPresentInfoKHR *pPresentInfo,
+    bool on_queue_present(VkDevice device, VkQueue queue, const VkPresentInfoKHR *pPresentInfo,
                           VkResult &outResult) override;
 
   private:

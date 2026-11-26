@@ -93,9 +93,12 @@ VkResult MultiviewDescriptors::allocate(VkDevice device, const VkDescriptorSetAl
                 auto record = std::make_shared<MultiviewDescriptorSet>();
                 record->device = device; record->pool = info->descriptorPool; record->layout = layout->second;
                 record->core_only = core_pool && !info->pNext && layout->second->core_only;
-                for (const auto& b : layout->second->bindings)
+                for (const auto& b : layout->second->bindings) {
                     if (b.info.descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)
                         record->inputs[b.info.binding].resize(b.info.descriptorCount);
+                    if (b.info.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                        record->storage[b.info.binding].resize(b.info.descriptorCount);
+                }
                 size_t images = 0;
                 for (const auto& b : layout->second->bindings) if (image_descriptor(b.info.descriptorType)) images += b.info.descriptorCount;
                 record->image_scratch.resize(images);
@@ -135,8 +138,11 @@ bool MultiviewDescriptors::update_native_layouts(VkDevice device, uint32_t wc, c
         if (image_descriptor(native.descriptorType) && native.descriptorCount) {
             auto& scratch = sets_.find(DeviceObjectKey::make(device,native.dstSet))->second->image_scratch;
             std::memcpy(scratch.data(),native.pImageInfo,sizeof(VkDescriptorImageInfo) * native.descriptorCount);
-            for (uint32_t i = 0; i < native.descriptorCount; ++i)
+            for (uint32_t i = 0; i < native.descriptorCount; ++i) {
                 scratch[i].imageLayout = attachment_descriptor_layout(device,scratch[i].imageView,scratch[i].imageLayout);
+                const auto view = MultiviewAttachments::get().acquire_view(device,scratch[i].imageView);
+                if (view) scratch[i].imageView = view->descriptor_view(native.descriptorType,scratch[i].imageView);
+            }
             native.pImageInfo = scratch.data();
         }
         update(device,1,&native,0,nullptr);
@@ -153,8 +159,9 @@ void MultiviewDescriptors::retire_locked(const std::shared_ptr<MultiviewDescript
     }
 }
 void MultiviewDescriptors::write_locked(VkDevice device, MultiviewDescriptorSet& set,
+    std::map<uint32_t,std::vector<MultiviewDescriptorSet::Input>>& images_map,
     uint32_t binding, uint32_t element, uint32_t count, const VkDescriptorImageInfo* images, size_t stride) {
-    Cursor cursor(set.inputs, binding, element);
+    Cursor cursor(images_map, binding, element);
     for (uint32_t i = 0; i < count; ++i, cursor.next()) {
         auto* target = cursor.value();
         if (!target) { set.tracked = false; return; }
@@ -173,17 +180,21 @@ void MultiviewDescriptors::update(VkDevice device, uint32_t wc, const VkWriteDes
         if (found == sets_.end()) continue;
         revised(*found->second);
         if (w.descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)
-            write_locked(device, *found->second, w.dstBinding, w.dstArrayElement, w.descriptorCount, w.pImageInfo, sizeof(VkDescriptorImageInfo));
+            write_locked(device, *found->second, found->second->inputs,w.dstBinding, w.dstArrayElement, w.descriptorCount, w.pImageInfo, sizeof(VkDescriptorImageInfo));
+        if (w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+            write_locked(device, *found->second, found->second->storage,w.dstBinding, w.dstArrayElement, w.descriptorCount, w.pImageInfo, sizeof(VkDescriptorImageInfo));
     }
     for (uint32_t i = 0; i < cc; ++i) {
         const auto& c = copies[i]; const auto target = sets_.find(DeviceObjectKey::make(device, c.dstSet));
         if (target == sets_.end()) continue;
         auto& dst = *target->second; revised(dst);
-        if (!dst.inputs.count(c.dstBinding)) continue;
+        auto* target_images = dst.inputs.count(c.dstBinding) ? &dst.inputs : dst.storage.count(c.dstBinding) ? &dst.storage : nullptr;
+        if (!target_images) continue;
         const auto source = sets_.find(DeviceObjectKey::make(device, c.srcSet));
         if (source == sets_.end()) { dst.tracked = false; continue; }
-        Cursor out(dst.inputs, c.dstBinding, c.dstArrayElement);
-        Cursor in(source->second->inputs, c.srcBinding, c.srcArrayElement);
+        auto& source_images = target_images == &dst.inputs ? source->second->inputs : source->second->storage;
+        Cursor out(*target_images, c.dstBinding, c.dstArrayElement);
+        Cursor in(source_images, c.srcBinding, c.srcArrayElement);
         for (uint32_t n = 0; n < c.descriptorCount; ++n, out.next(), in.next()) {
             if (!out.value() || !in.value()) { dst.tracked = false; break; }
             *out.value() = *in.value();
@@ -209,8 +220,31 @@ void MultiviewDescriptors::update_template(VkDevice device, VkDescriptorSet set,
     const auto tmpl = templates_.find(DeviceObjectKey::make(device, handle));
     if (tmpl == templates_.end()) { record.tracked = false; return; }
     for (const auto& e : tmpl->second.entries) if (e.descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT && e.descriptorCount)
-        write_locked(device, record, e.dstBinding, e.dstArrayElement, e.descriptorCount,
+        write_locked(device, record, record.inputs,e.dstBinding, e.dstArrayElement, e.descriptorCount,
             reinterpret_cast<const VkDescriptorImageInfo*>(static_cast<const char*>(data) + e.offset), e.stride);
+    for (const auto& e : tmpl->second.entries) if (e.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && e.descriptorCount)
+        write_locked(device, record, record.storage,e.dstBinding, e.dstArrayElement, e.descriptorCount,
+            reinterpret_cast<const VkDescriptorImageInfo*>(static_cast<const char*>(data) + e.offset), e.stride);
+}
+VkResult MultiviewDescriptors::storage_swizzles(VkDevice device, const std::vector<VkDescriptorSet>& bound,
+    std::vector<StorageImageSwizzle>& result) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    try {
+        for (uint32_t s = 0; s < bound.size(); ++s) {
+            const auto found = sets_.find(DeviceObjectKey::make(device,bound[s])); if (found == sets_.end()) continue;
+            const auto& set = *found->second; if (!set.alive || !set.tracked) return VK_ERROR_FEATURE_NOT_PRESENT;
+            for (const auto& binding : set.storage) {
+                StorageImageSwizzle mapping{s,binding.first,{}}; bool changed = false;
+                mapping.swap_rb.reserve(binding.second.size());
+                for (const auto& image : binding.second) {
+                    const bool swap = image.view && image.view->storage_swap_rb();
+                    mapping.swap_rb.push_back(swap); changed |= swap;
+                }
+                if (changed) result.push_back(std::move(mapping));
+            }
+        }
+        return VK_SUCCESS;
+    } catch (const std::bad_alloc&) { return VK_ERROR_OUT_OF_HOST_MEMORY; }
 }
 void MultiviewDescriptors::forget_device(VkDevice device) {
     std::lock_guard<std::mutex> lock(mutex_);

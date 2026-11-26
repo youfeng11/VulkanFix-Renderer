@@ -158,6 +158,11 @@ void *get_real_proc(VkInstance, VkDevice, const char *name) {
 }
 }
 static const auto physical = (VkPhysicalDevice)(uintptr_t)0x123;
+static PropertyQueryProvider property_provider() {
+    return {VK_NULL_HANDLE, nullptr, [](void*, VkInstance instance, const char* name) {
+        return get_real_proc(instance, VK_NULL_HANDLE, name);
+    }, native_properties2_proc(physical)};
+}
 int main() {
     VkPhysicalDeviceVulkan11Properties p11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES};
     VkPhysicalDeviceVulkan12Properties p12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
@@ -169,7 +174,7 @@ int main() {
     query.pNext = &p11;
     p12.shaderDenormPreserveFloat64 = 0xdeadbeef;
     {
-        PromotedPropertyQuery bridge(physical, &query);
+        PromotedPropertyQuery bridge(physical, &query, property_provider());
         bridge.query_native();
         auto timeline = vku::find_pnext_mut<VkPhysicalDeviceTimelineSemaphoreProperties>(
             query.pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_PROPERTIES);
@@ -208,7 +213,7 @@ int main() {
     VkPhysicalDeviceDriverProperties child{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
     query.pNext = &child;
     {
-        PromotedPropertyQuery bridge(physical, &query);
+        PromotedPropertyQuery bridge(physical, &query, property_provider());
         bridge.query_native();
     }
     check(!strcmp(child.driverName, p12.driverName) && child.driverID == p12.driverID,
@@ -218,7 +223,7 @@ int main() {
     query.pNext = &p11;
     p11.pNext = &p12;
     {
-        PromotedPropertyQuery bridge(physical, &query);
+        PromotedPropertyQuery bridge(physical, &query, property_provider());
         bridge.query_native();
     }
     check(invalid_nodes == 0 && !p11.subgroupSize && !p11.deviceUUID[0] &&
@@ -227,7 +232,7 @@ int main() {
 
     native_extension = false;
     {
-        PromotedPropertyQuery bridge(physical, &query);
+        PromotedPropertyQuery bridge(physical, &query, property_provider());
         bridge.query_native();
     }
     check(!p12.driverID && !p12.driverName[0] && !p11.maxMemoryAllocationSize &&
@@ -235,7 +240,7 @@ int main() {
           "missing 1.0 extensions do not invent UUIDs, driver identity, or limits");
     allow_properties2 = false;
     {
-        PromotedPropertyQuery bridge(physical, &query);
+        PromotedPropertyQuery bridge(physical, &query, property_provider());
         bridge.query_native();
     }
     check(query.properties.vendorID == 0x13b5 && query.pNext == &p11 && p11.pNext == &p12,
@@ -244,7 +249,7 @@ int main() {
 
     driver_api = VK_API_VERSION_1_2;
     {
-        PromotedPropertyQuery bridge(physical, &query);
+        PromotedPropertyQuery bridge(physical, &query, property_provider());
         bridge.query_native();
     }
     check(p11.subgroupSize == 64 &&
@@ -261,10 +266,10 @@ int main() {
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES};
             VkPhysicalDeviceProperties2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p};
             {
-                PromotedPropertyQuery outer(physical, &q);
+                PromotedPropertyQuery outer(physical, &q, property_provider());
                 outer.query_native();
                 VkPhysicalDeviceProperties2 nested{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-                PromotedPropertyQuery inner(physical, &nested);
+                PromotedPropertyQuery inner(physical, &nested, property_provider());
                 inner.query_native();
             }
             if (p.subgroupSize != 16 || q.pNext != &p || p.pNext)

@@ -19,10 +19,6 @@ public:
         pUserData = nullptr;
     }
 
-    bool on_get_buffer_device_address(
-        VkDevice device,
-        const VkBufferDeviceAddressInfo* pInfo,
-        VkDeviceAddress& outAddress) override;
 };
 
 #endif // BUFFER_DEVICE_ADDRESS_H

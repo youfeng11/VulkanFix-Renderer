@@ -16,11 +16,9 @@ struct DeviceRoutingTestAccess {
     static uint32_t count(LayerManager& manager) { return manager.m_device_count.load(); }
     static bool metadata_empty(LayerManager& manager) {
         std::shared_lock<std::shared_mutex> tables(manager.m_table_rw_mutex);
-        std::shared_lock<std::shared_mutex> commands(manager.m_cmd_device_rw_mutex);
-        std::shared_lock<std::shared_mutex> info(manager.m_device_info_mutex);
-        return manager.m_device_tables.empty() && manager.m_device_bypass_flags.empty() &&
-               manager.m_cmd_devices.empty() && manager.m_queue_devices.empty() &&
-               manager.m_device_queues.empty() && manager.m_device_spirv_versions.empty();
+        const auto commands = manager.m_execution.counts();
+        return manager.m_device_repairs.empty() && manager.m_devices.empty() && manager.m_device_tables.empty() && manager.m_device_bypass_flags.empty() &&
+               !commands.commands && !commands.queues && !commands.device_queues && !commands.pools && !commands.families && manager.m_shader_devices.empty();
     }
 };
 
@@ -63,12 +61,12 @@ void VKAPI_CALL properties(VkPhysicalDevice physical, VkPhysicalDeviceProperties
 VkResult VKAPI_CALL extensions(VkPhysicalDevice physical, const char*, uint32_t* count,
                                VkExtensionProperties* out) {
     if (physical != physical_c && physical != physical_d) { *count = 0; return VK_SUCCESS; }
-    const uint32_t size = physical == physical_d ? 2 : 1;
+    const uint32_t size = physical == physical_d ? 3 : 1;
     if (!out) { *count = size; return VK_SUCCESS; }
     const uint32_t written = std::min(*count,size);
     for (uint32_t i = 0; i < written; ++i) {
         out[i] = {}; out[i].specVersion = 1;
-        strcpy(out[i].extensionName,i ? VK_KHR_MAINTENANCE1_EXTENSION_NAME :
+        strcpy(out[i].extensionName,i == 2 ? VK_KHR_MAINTENANCE2_EXTENSION_NAME : i == 1 ? VK_KHR_MAINTENANCE1_EXTENSION_NAME :
             physical == physical_c ? VK_KHR_STORAGE_BUFFER_STORAGE_CLASS_EXTENSION_NAME : VK_KHR_DEVICE_GROUP_EXTENSION_NAME);
     }
     *count = written; return written < size ? VK_INCOMPLETE : VK_SUCCESS;

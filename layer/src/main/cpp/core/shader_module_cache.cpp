@@ -1,4 +1,5 @@
 #include "shader_module_cache.h"
+#include "vk_pnext.h"
 
 namespace vkfix {
 ShaderModuleCache &ShaderModuleCache::get() {
@@ -6,14 +7,26 @@ ShaderModuleCache &ShaderModuleCache::get() {
     return instance;
 }
 
+namespace {
+std::shared_ptr<const std::vector<uint32_t>> own_spirv(const VkShaderModuleCreateInfo* info) {
+    if (!info || !info->pCode || info->codeSize < 5 * sizeof(uint32_t) || info->codeSize % sizeof(uint32_t))
+        return {};
+    return std::make_shared<const std::vector<uint32_t>>(info->pCode, info->pCode + info->codeSize / sizeof(uint32_t));
+}
+}
+
+std::shared_ptr<const std::vector<uint32_t>> ShaderModuleCache::acquire_stage(
+        VkDevice device, const VkPipelineShaderStageCreateInfo& stage) const {
+    if (stage.module) return acquire(device, stage.module);
+    return own_spirv(vku::find_pnext<VkShaderModuleCreateInfo>(stage.pNext, VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO));
+}
+
 void ShaderModuleCache::remember(VkDevice device, VkShaderModule module,
                                  const VkShaderModuleCreateInfo *ci, bool specialize_at_pipeline,
                                  bool select_view_at_pipeline) {
-    if (!device || !module || !ci || !ci->pCode || ci->codeSize < 5 * sizeof(uint32_t) ||
-        ci->codeSize % sizeof(uint32_t) != 0)
-        return;
-    auto words = std::make_shared<const std::vector<uint32_t>>(
-        ci->pCode, ci->pCode + ci->codeSize / sizeof(uint32_t));
+    if (!device || !module) return;
+    auto words = own_spirv(ci);
+    if (!words) return;
     std::lock_guard<std::mutex> lock(mutex_);
     modules_[{device, module}] = {std::move(words), specialize_at_pipeline, select_view_at_pipeline};
 }

@@ -114,6 +114,14 @@ static std::shared_ptr<VkBaseOutStructure> clone_input_node(const VkBaseInStruct
         }
         return {owned, reinterpret_cast<VkBaseOutStructure*>(owned.get())};
     }
+    case VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_INDIRECT_BUFFER_INFO_NV: {
+        if (!(kind & 8192)) return {};
+        auto original = reinterpret_cast<const VkComputePipelineIndirectBufferInfoNV*>(node);
+        auto owned = std::make_shared<VkComputePipelineIndirectBufferInfoNV>(*original);
+        if (deep) {
+        }
+        return {owned, reinterpret_cast<VkBaseOutStructure*>(owned.get())};
+    }
     case VK_STRUCTURE_TYPE_CUSTOM_RESOLVE_CREATE_INFO_EXT: {
         if (!(kind & 768)) return {};
         auto original = reinterpret_cast<const VkCustomResolveCreateInfoEXT*>(node);
@@ -556,7 +564,7 @@ static std::shared_ptr<VkBaseOutStructure> clone_input_node(const VkBaseInStruct
         return {owned, reinterpret_cast<VkBaseOutStructure*>(owned.get())};
     }
     case VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR: {
-        if (!(kind & 256)) return {};
+        if (!(kind & 8448)) return {};
         auto original = reinterpret_cast<const VkPipelineBinaryInfoKHR*>(node);
         auto owned = std::make_shared<VkPipelineBinaryInfoKHR>(*original);
         if (deep) {
@@ -565,7 +573,7 @@ static std::shared_ptr<VkBaseOutStructure> clone_input_node(const VkBaseInStruct
         return {owned, reinterpret_cast<VkBaseOutStructure*>(owned.get())};
     }
     case VK_STRUCTURE_TYPE_PIPELINE_COMPILER_CONTROL_CREATE_INFO_AMD: {
-        if (!(kind & 256)) return {};
+        if (!(kind & 8448)) return {};
         auto original = reinterpret_cast<const VkPipelineCompilerControlCreateInfoAMD*>(node);
         auto owned = std::make_shared<VkPipelineCompilerControlCreateInfoAMD>(*original);
         if (deep) {
@@ -573,7 +581,7 @@ static std::shared_ptr<VkBaseOutStructure> clone_input_node(const VkBaseInStruct
         return {owned, reinterpret_cast<VkBaseOutStructure*>(owned.get())};
     }
     case VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO: {
-        if (!(kind & 256)) return {};
+        if (!(kind & 8448)) return {};
         auto original = reinterpret_cast<const VkPipelineCreateFlags2CreateInfo*>(node);
         auto owned = std::make_shared<VkPipelineCreateFlags2CreateInfo>(*original);
         if (deep) {
@@ -581,7 +589,7 @@ static std::shared_ptr<VkBaseOutStructure> clone_input_node(const VkBaseInStruct
         return {owned, reinterpret_cast<VkBaseOutStructure*>(owned.get())};
     }
     case VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO: {
-        if (!(kind & 256)) return {};
+        if (!(kind & 8448)) return {};
         auto original = reinterpret_cast<const VkPipelineCreationFeedbackCreateInfo*>(node);
         auto owned = std::make_shared<VkPipelineCreationFeedbackCreateInfo>(*original);
         if (deep) {
@@ -650,7 +658,7 @@ static std::shared_ptr<VkBaseOutStructure> clone_input_node(const VkBaseInStruct
         return {owned, reinterpret_cast<VkBaseOutStructure*>(owned.get())};
     }
     case VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO: {
-        if (!(kind & 256)) return {};
+        if (!(kind & 8448)) return {};
         auto original = reinterpret_cast<const VkPipelineRobustnessCreateInfo*>(node);
         auto owned = std::make_shared<VkPipelineRobustnessCreateInfo>(*original);
         if (deep) {
@@ -800,6 +808,14 @@ static std::shared_ptr<VkBaseOutStructure> clone_input_node(const VkBaseInStruct
         }
         return {owned, reinterpret_cast<VkBaseOutStructure*>(owned.get())};
     }
+    case VK_STRUCTURE_TYPE_SUBPASS_SHADING_PIPELINE_CREATE_INFO_HUAWEI: {
+        if (!(kind & 8192)) return {};
+        auto original = reinterpret_cast<const VkSubpassShadingPipelineCreateInfoHUAWEI*>(node);
+        auto owned = std::make_shared<VkSubpassShadingPipelineCreateInfoHUAWEI>(*original);
+        if (deep) {
+        }
+        return {owned, reinterpret_cast<VkBaseOutStructure*>(owned.get())};
+    }
     case VK_STRUCTURE_TYPE_THROTTLE_HINT_SUBMIT_INFO_SEC: {
         if (!(kind & 1)) return {};
         auto original = reinterpret_cast<const VkThrottleHintSubmitInfoSEC*>(node);
@@ -835,7 +851,7 @@ static std::shared_ptr<VkBaseOutStructure> clone_input_node(const VkBaseInStruct
         return {owned, reinterpret_cast<VkBaseOutStructure*>(owned.get())};
     }
     case VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT: {
-        if (!(kind & 256)) return {};
+        if (!(kind & 8448)) return {};
         auto original = reinterpret_cast<const VkValidationFeaturesEXT*>(node);
         auto owned = std::make_shared<VkValidationFeaturesEXT>(*original);
         if (deep) {

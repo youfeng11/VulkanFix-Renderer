@@ -41,9 +41,11 @@ private:
 bool creation_chain_clean = false;
 bool active_timeline = false;
 static VKAPI_ATTR VkResult VKAPI_CALL extensions(VkPhysicalDevice, const char*, uint32_t* count, VkExtensionProperties* out) {
-    if (!out) { *count = 1; return VK_SUCCESS; }
-    if (!*count) return VK_INCOMPLETE;
-    *out = {}; strcpy(out->extensionName,VK_KHR_MAINTENANCE1_EXTENSION_NAME); out->specVersion = 1; *count = 1; return VK_SUCCESS;
+    const char* names[] = {VK_KHR_MAINTENANCE1_EXTENSION_NAME,VK_KHR_MAINTENANCE2_EXTENSION_NAME};
+    if (!out) { *count = 2; return VK_SUCCESS; }
+    const auto written = std::min(*count,2u);
+    for (uint32_t i = 0; i < written; ++i) { out[i] = {}; strcpy(out[i].extensionName,names[i]); out[i].specVersion = 1; }
+    *count = written; return written < 2 ? VK_INCOMPLETE : VK_SUCCESS;
 }
 bool last_export_missing = false;
 VkSemaphore created_semaphore = (VkSemaphore)0x7788;
@@ -183,6 +185,34 @@ void *timeline_mock_proc(const char *name) {
     return nullptr;
 }
 void run_timeline_regressions(void (*check)(bool, const char *)) {
+    {
+        struct Probe : TimelineSemaphoreModule {
+            bool supported = false;
+            unsigned probes = 0;
+            bool query_native_support(VkPhysicalDevice) override { ++probes; return supported; }
+        } probe;
+        auto& instances = vkfix::state::InstanceState::get();
+        const auto instance = reinterpret_cast<VkInstance>(uintptr_t(0xca501));
+        const auto physical = reinterpret_cast<VkPhysicalDevice>(uintptr_t(0xca502));
+        auto publish = [&] {
+            instances.remember(instance,VK_API_VERSION_1_1,VK_API_VERSION_1_1,{});
+            instances.remember_physicals(instance,1,&physical);
+        };
+        publish();
+        const bool original = probe.is_phys_device_native(physical);
+        probe.supported = true;
+        instances.remember_physicals(instance,1,&physical);
+        check(!original && !probe.is_phys_device_native(physical) && probe.probes == 1,
+              "re-enumeration preserves the cached timeline decision for the same physical device");
+        auto retired = instances.physical_state(physical);
+        instances.forget(instance);
+        publish();
+        retired->remember_native_extension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, false);
+        check(probe.is_phys_device_native(physical) && probe.probes == 2,
+              "reused instance and physical handles obtain a fresh timeline decision despite a retained old record");
+        instances.forget(instance);
+    }
+
     active_timeline = true;
     auto &manager = LayerManager::get();
     auto owned = std::make_unique<TimelineSemaphoreModule>();
@@ -192,9 +222,10 @@ void run_timeline_regressions(void (*check)(bool, const char *)) {
     VkDevice a{}, b{}, c{};
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     // Timeline native-route checks require no unrelated attachment replay.
-    // Keep the legacy device API but explicitly enable its native M1 backend.
-    const char* native_m1 = VK_KHR_MAINTENANCE1_EXTENSION_NAME;
-    dci.enabledExtensionCount = 1; dci.ppEnabledExtensionNames = &native_m1;
+    // Keep the legacy API with native M1/M2 so attachment emulation does not
+    // independently intercept events or alter the route under test.
+    const char* native_attachments[] = {VK_KHR_MAINTENANCE1_EXTENSION_NAME,VK_KHR_MAINTENANCE2_EXTENSION_NAME};
+    dci.enabledExtensionCount = 2; dci.ppEnabledExtensionNames = native_attachments;
     auto physical = (VkPhysicalDevice)(uintptr_t)0x123;
     check(manager.dispatch_create_device(physical, &dci, nullptr, &a) == VK_SUCCESS &&
               manager.dispatch_create_device(physical, &dci, nullptr, &b) == VK_SUCCESS &&

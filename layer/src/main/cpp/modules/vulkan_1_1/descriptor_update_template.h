@@ -1,7 +1,7 @@
 #ifndef DESCRIPTOR_UPDATE_TEMPLATE_H
 #define DESCRIPTOR_UPDATE_TEMPLATE_H
 
-#include "extension_module_base.h"
+#include "core/extension_module_base.h"
 #include "core/host_object_allocator.h"
 #include <mutex>
 #include <unordered_map>

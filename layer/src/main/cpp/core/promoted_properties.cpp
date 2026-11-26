@@ -1,5 +1,6 @@
 #include "promoted_properties.h"
 #include "driver_loader.h"
+#include "native_physical_query_proc.h"
 #include "native_instance_state.h"
 #include <algorithm>
 #include <cstddef>
@@ -80,35 +81,14 @@ void restore_links(const Links &links) {
 
 PFN_vkGetPhysicalDeviceProperties2
 native_properties2_proc(VkPhysicalDevice physical) {
-  if (auto context = vkfix::native_physical_query_context(physical)) {
-    if (context->query2 == vkfix::NativeQuery2Route::Legacy) return nullptr;
-    const auto* name = context->query2 == vkfix::NativeQuery2Route::Core
-        ? "vkGetPhysicalDeviceProperties2" : "vkGetPhysicalDeviceProperties2KHR";
-    if (auto gipa = get_real_instance_proc_addr())
-      return (PFN_vkGetPhysicalDeviceProperties2)gipa(context->instance,name);
-    return (PFN_vkGetPhysicalDeviceProperties2)get_real_proc(context->instance,VK_NULL_HANDLE,name);
-  }
-  auto instance = vkfix::native_instance_for_physical(physical);
-  if (!instance)
-    instance = get_last_instance();
-  if (auto gipa = get_real_instance_proc_addr()) {
-    auto proc = (PFN_vkGetPhysicalDeviceProperties2)gipa(
-        instance, "vkGetPhysicalDeviceProperties2");
-    return proc ? proc
-                : (PFN_vkGetPhysicalDeviceProperties2)gipa(
-                      instance, "vkGetPhysicalDeviceProperties2KHR");
-  }
-  auto proc = (PFN_vkGetPhysicalDeviceProperties2)get_real_proc(
-      instance, VK_NULL_HANDLE, "vkGetPhysicalDeviceProperties2");
-  return proc ? proc
-              : (PFN_vkGetPhysicalDeviceProperties2)get_real_proc(
-                    instance, VK_NULL_HANDLE,
-                    "vkGetPhysicalDeviceProperties2KHR");
+  return vkfix::native_physical_query_proc<PFN_vkGetPhysicalDeviceProperties2>(
+      physical, "vkGetPhysicalDeviceProperties2", "vkGetPhysicalDeviceProperties2KHR");
 }
 
 struct PromotedPropertyQuery::State {
   VkPhysicalDevice physical;
-  VkInstance instance;
+  PropertyQueryProvider provider;
+  PFN_vkGetPhysicalDeviceProperties properties = nullptr;
   VkPhysicalDeviceProperties2 *root;
   uint32_t api = VK_API_VERSION_1_0;
   std::set<std::string> device_extensions, instance_extensions;
@@ -123,22 +103,19 @@ struct PromotedPropertyQuery::State {
             (group.instance ? instance_extensions : device_extensions)
                 .count(group.extension));
   }
-  State(VkPhysicalDevice physical, VkPhysicalDeviceProperties2 *output)
-      : physical(physical), instance(vkfix::native_instance_for_physical(physical)), root(output) {
-    if (!instance) instance = get_last_instance();
+  State(VkPhysicalDevice physical, VkPhysicalDeviceProperties2 *output, PropertyQueryProvider provider)
+      : physical(physical), provider(provider), root(output) {
     if (!root)
       return;
-    auto props = (PFN_vkGetPhysicalDeviceProperties)get_real_proc(
-        instance, VK_NULL_HANDLE, "vkGetPhysicalDeviceProperties");
-    if (props) {
+    properties = provider.proc<PFN_vkGetPhysicalDeviceProperties>(provider.instance, "vkGetPhysicalDeviceProperties");
+    if (properties) {
       VkPhysicalDeviceProperties native{};
-      props(physical, &native);
+      properties(physical, &native);
       api = vkfix::limit_native_device_api(physical,native.apiVersion);
     }
     if (api >= VK_API_VERSION_1_2)
       return;
-    auto dev_ext = (PFN_vkEnumerateDeviceExtensionProperties)get_real_proc(
-        instance, VK_NULL_HANDLE,
+    auto dev_ext = provider.proc<PFN_vkEnumerateDeviceExtensionProperties>(provider.instance,
         "vkEnumerateDeviceExtensionProperties");
     if (dev_ext)
       device_extensions =
@@ -147,12 +124,10 @@ struct PromotedPropertyQuery::State {
           });
     if (api < VK_API_VERSION_1_1) {
       auto context = vkfix::native_state_for_physical(physical);
-      auto inst_ext = (PFN_vkEnumerateInstanceExtensionProperties)get_real_proc(
-          VK_NULL_HANDLE, VK_NULL_HANDLE,
-          "vkEnumerateInstanceExtensionProperties");
       if (context)
         instance_extensions = context->enabled_extensions;
-      else if (inst_ext)
+      else if (auto inst_ext = provider.proc<PFN_vkEnumerateInstanceExtensionProperties>(
+                   VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties"))
         instance_extensions =
             enumerate_extensions([&](uint32_t *n, VkExtensionProperties *e) {
               return inst_ext(nullptr, n, e);
@@ -216,23 +191,17 @@ struct PromotedPropertyQuery::State {
     }
     *tail = nullptr;
     root->pNext = head;
-    if (auto proc = native_properties2_proc(physical))
-      proc(physical, root);
-    else if (auto proc = (PFN_vkGetPhysicalDeviceProperties)get_real_proc(
-                 instance, VK_NULL_HANDLE,
-                 "vkGetPhysicalDeviceProperties"))
-      proc(physical, &root->properties);
+    if (provider.query2)
+      provider.query2(physical, root);
+    else if (properties)
+      properties(physical, &root->properties);
     restore_links(links);
     root->pNext = links.empty() ? nullptr : links.front().first;
   }
   VkSampleCountFlags integer_samples() const {
-    auto format_props = (PFN_vkGetPhysicalDeviceFormatProperties)get_real_proc(
-        instance, VK_NULL_HANDLE,
-        "vkGetPhysicalDeviceFormatProperties");
+    auto format_props = provider.proc<PFN_vkGetPhysicalDeviceFormatProperties>(provider.instance, "vkGetPhysicalDeviceFormatProperties");
     auto image_props =
-        (PFN_vkGetPhysicalDeviceImageFormatProperties)get_real_proc(
-            instance, VK_NULL_HANDLE,
-            "vkGetPhysicalDeviceImageFormatProperties");
+        provider.proc<PFN_vkGetPhysicalDeviceImageFormatProperties>(provider.instance, "vkGetPhysicalDeviceImageFormatProperties");
     if (!format_props || !image_props)
       return VK_SAMPLE_COUNT_1_BIT;
     VkSampleCountFlags result = ~VkSampleCountFlags(0);
@@ -278,8 +247,8 @@ struct PromotedPropertyQuery::State {
   }
 };
 PromotedPropertyQuery::PromotedPropertyQuery(
-    VkPhysicalDevice physical, VkPhysicalDeviceProperties2 *output)
-    : state(std::make_unique<State>(physical, output)) {}
+    VkPhysicalDevice physical, VkPhysicalDeviceProperties2 *output, PropertyQueryProvider provider)
+    : state(std::make_unique<State>(physical, output, provider)) {}
 PromotedPropertyQuery::~PromotedPropertyQuery() = default;
 void PromotedPropertyQuery::query_native() { state->query_native(); }
 uint32_t PromotedPropertyQuery::native_api_version() const { return state->api; }

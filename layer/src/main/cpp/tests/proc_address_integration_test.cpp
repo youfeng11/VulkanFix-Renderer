@@ -68,6 +68,9 @@ int main(int argc, char** argv) {
     check(gipa(b, "vkCmdDispatchBaseKHR") != nullptr, "GIPA exposes available device extension commands without requiring a device");
     check(gdpa(da, "vkCmdBeginDebugUtilsLabelEXT") && gdpa(db, "vkCmdBeginDebugUtilsLabelEXT"), "GDPA inherits enabled instance extension commands");
     check(!gdpa(da, "vkQueuePresentKHR") && !gdpa(da, "vkCmdBeginRenderingKHR"), "unrequested native and emulated device extension commands are null");
+    check(!gdpa(da,"vkGetBufferDeviceAddressKHR") && !gdpa(da,"vkGetBufferDeviceAddressEXT") &&
+          !gdpa(da,"vkGetBufferOpaqueCaptureAddressKHR") && !gdpa(da,"vkGetDeviceMemoryOpaqueCaptureAddressKHR"),
+          "unrequested address and capture aliases remain hidden through public GDPA");
     VkQueue queue{}; auto get_queue = (PFN_vkGetDeviceQueue)gdpa(db, "vkGetDeviceQueue"); get_queue(db, family, 0, &queue);
     check(queue != VK_NULL_HANDLE, "authorized native device command is callable");
     auto destroy_device = (PFN_vkDestroyDevice)gdpa(da, "vkDestroyDevice"); destroy_device(db, nullptr); destroy_device(da, nullptr);

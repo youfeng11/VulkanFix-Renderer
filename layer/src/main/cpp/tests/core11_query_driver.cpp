@@ -10,6 +10,10 @@
 #define EXPORT extern "C" __attribute__((visibility("default")))
 namespace {
 unsigned next_instance = 0, mismatches = 0;
+VkImageCreateFlags last_image_flags = 0;
+bool maintenance2_mode(const char* mode) {
+    const auto* value = getenv("VKFIX_CORE11_QUERY_IMAGE_M2"); return value && !strcmp(value,mode);
+}
 int route() {
     const char* value = getenv("VKFIX_CORE11_QUERY_ROUTE");
     return value && !strcmp(value, "core") ? 1 : value && !strcmp(value, "khr") ? 2 : 0;
@@ -78,6 +82,10 @@ template<unsigned N> void VKAPI_CALL properties2(VkPhysicalDevice p, VkPhysicalD
 }
 template<unsigned N> void VKAPI_CALL format(VkPhysicalDevice p, VkFormat, VkFormatProperties* out) {
     verify<N>(p); *out = {}; out->bufferFeatures = VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
+    if (getenv("VKFIX_CORE11_QUERY_IMAGE_M2")) {
+        out->optimalTilingFeatures = out->linearTilingFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+        return;
+    }
     const auto* mode = getenv("VKFIX_CORE11_QUERY_FORMAT_MODE");
     if (!mode || format_mode("zero")) return;
     out->linearTilingFeatures = VK_FORMAT_FEATURE_BLIT_SRC_BIT;
@@ -89,16 +97,21 @@ template<unsigned N> void VKAPI_CALL format(VkPhysicalDevice p, VkFormat, VkForm
 }
 template<unsigned N> VkResult VKAPI_CALL device_extensions(VkPhysicalDevice p, const char*, uint32_t* count, VkExtensionProperties* out) {
     verify<N>(p);
-    if (format_mode("enum-error")) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    const uint32_t size = format_mode("native-khr") ? 1 : 0;
+    if (format_mode("enum-error") || maintenance2_mode("enum-error")) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    const uint32_t size = (format_mode("native-khr") ? 1 : 0) + (maintenance2_mode("native-khr") ? 1 : 0);
     if (!out) { *count = size; return VK_SUCCESS; }
     const auto written = std::min(*count, size);
-    if (written) { *out = {}; strcpy(out->extensionName, VK_KHR_MAINTENANCE_1_EXTENSION_NAME); out->specVersion = 2; }
+    for (uint32_t i = 0; i < written; ++i) {
+        out[i] = {}; strcpy(out[i].extensionName,format_mode("native-khr") && !i ? VK_KHR_MAINTENANCE_1_EXTENSION_NAME : VK_KHR_MAINTENANCE_2_EXTENSION_NAME);
+        out[i].specVersion = 2;
+    }
     *count = written; return written < size ? VK_INCOMPLETE : VK_SUCCESS;
 }
 template<unsigned N> VkResult VKAPI_CALL image(VkPhysicalDevice p, VkFormat format, VkImageType,
-    VkImageTiling, VkImageUsageFlags, VkImageCreateFlags, VkImageFormatProperties* out) {
+    VkImageTiling, VkImageUsageFlags, VkImageCreateFlags flags, VkImageFormatProperties* out) {
     verify<N>(p);
+    last_image_flags = flags;
+    if ((flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) && api() < VK_API_VERSION_1_1 && !maintenance2_mode("native-khr")) return VK_ERROR_FORMAT_NOT_SUPPORTED;
     if (format == VK_FORMAT_UNDEFINED) return VK_ERROR_FORMAT_NOT_SUPPORTED;
     *out = {}; out->maxExtent = {128 + N, 64, 1}; out->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
     return VK_SUCCESS;
@@ -202,6 +215,7 @@ template<unsigned N> PFN_vkVoidFunction proc(const char* name) {
 }
 } // namespace
 EXPORT unsigned core11_query_mismatches() { return mismatches; }
+EXPORT uint32_t core11_query_last_image_flags() { return last_image_flags; }
 EXPORT PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance instance, const char* name) {
 #define GLOBAL(command, function) if (!strcmp(name, #command)) return (PFN_vkVoidFunction)function
     GLOBAL(vkGetInstanceProcAddr, vkGetInstanceProcAddr);

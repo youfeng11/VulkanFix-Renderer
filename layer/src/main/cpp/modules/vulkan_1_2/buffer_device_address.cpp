@@ -1,8 +1,5 @@
 #include "buffer_device_address.h"
-#include "layer_manager.h"
-#include "driver_loader.h"
-#include "vk_pnext.h"
-#include <string.h>
+#include "core/layer_manager.h"
 
 REGISTER_LAYER_MODULE(BufferDeviceAddressModule);
 
@@ -19,49 +16,4 @@ void BufferDeviceAddressModule::on_enumerate_device_extensions(
     // list, including the distinction between the EXT and KHR variants.
     (void)physicalDevice;
     (void)extensions;
-}
-
-bool BufferDeviceAddressModule::on_get_buffer_device_address(
-    VkDevice device,
-    const VkBufferDeviceAddressInfo* pInfo,
-    VkDeviceAddress& outAddress
-) {
-    if (is_device_native(device)) {
-        // The driver exposes VK_KHR_buffer_device_address. Never substitute a
-        // CPU pointer for a GPU address: call the real entry point.
-        auto real_fn = (PFN_vkGetBufferDeviceAddressKHR)
-            get_real_proc(get_last_instance(), device, "vkGetBufferDeviceAddressKHR");
-        if (!real_fn) {
-            real_fn = (PFN_vkGetBufferDeviceAddressKHR)
-                get_real_proc(get_last_instance(), device, "vkGetBufferDeviceAddress");
-        }
-        if (real_fn) {
-            outAddress = real_fn(device, pInfo);
-            return true;
-        }
-        return false;
-    }
-
-    const auto& dt = LayerManager::get().get_dispatch_table(device);
-    if (dt.GetBufferDeviceAddress) {
-        outAddress = dt.GetBufferDeviceAddress(device, pInfo);
-        return true;
-    }
-
-    PFN_vkGetBufferDeviceAddressKHR real_fn =
-        (PFN_vkGetBufferDeviceAddressKHR) get_real_proc(get_last_instance(), device, "vkGetBufferDeviceAddressKHR");
-    if (!real_fn) {
-        real_fn = (PFN_vkGetBufferDeviceAddressKHR) get_real_proc(get_last_instance(), device, "vkGetBufferDeviceAddress");
-    }
-    if (!real_fn) {
-        real_fn = (PFN_vkGetBufferDeviceAddressKHR) get_real_proc(get_last_instance(), device, "vkGetBufferDeviceAddressEXT");
-    }
-    if (real_fn) {
-        outAddress = real_fn(device, pInfo);
-        return true;
-    }
-
-    // An opaque buffer handle is not a GPU address.
-    outAddress = 0;
-    return true;
 }

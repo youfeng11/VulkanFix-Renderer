@@ -1,4 +1,3 @@
-#include "core/driver_loader.h"
 #include "core/timeline_scheduler.h"
 #include "core/vk_pnext.h"
 #include <chrono>
@@ -241,11 +240,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL device_idle(VkDevice) {
     return VK_SUCCESS;
 }
 } // namespace
-extern "C" {
-VkInstance get_last_instance() {
-    return VK_NULL_HANDLE;
-}
-void *get_real_proc(VkInstance, VkDevice, const char *name) {
+namespace {
+struct ResolverContext { VkDevice device; unsigned calls = 0; };
+bool resolver_valid = true;
+void* resolve_native(void* context, VkDevice device, const char* name) {
+    auto& owner = *static_cast<ResolverContext*>(context);
+    resolver_valid &= owner.device == device;
+    ++owner.calls;
 #define MOCK(n, f)                                                                                 \
     if (!strcmp(name, n))                                                                          \
     return (void *)f
@@ -263,6 +264,12 @@ void *get_real_proc(VkInstance, VkDevice, const char *name) {
 #undef MOCK
     return nullptr;
 }
+VkResult start_scheduler(vkfix::TimelineScheduler& scheduler, VkDevice device, const VkDeviceCreateInfo& info) {
+    ResolverContext context{device};
+    const auto dispatch = vkfix::backend::load_timeline_dispatch(device,resolve_native,&context);
+    resolver_valid &= context.calls != 0;
+    return scheduler.start(device,info,dispatch);
+}
 }
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -276,7 +283,11 @@ int main() {
     VkDeviceCreateInfo ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     ci.queueCreateInfoCount = 1;
     ci.pQueueCreateInfos = &qci;
-    check(scheduler.start(a, ci) == VK_SUCCESS && scheduler.start(b, ci) == VK_SUCCESS,
+    vkfix::backend::TimelineDispatch wrong_device;
+    wrong_device.device = a;
+    check(scheduler.start(b,ci,wrong_device) == VK_ERROR_INITIALIZATION_FAILED && !scheduler.active(b),
+          "scheduler rejects a backend snapshot belonging to another device");
+    check(start_scheduler(scheduler,a,ci) == VK_SUCCESS && start_scheduler(scheduler,b,ci) == VK_SUCCESS,
           "start independent per-device queue schedulers");
     VkQueue q0{}, q1{};
     get_queue(a, 0, 0, &q0);
@@ -494,7 +505,7 @@ int main() {
           "a native callback can reenter scheduler state while ready worker work waits for queue "
           "access");
     const auto fence_device = (VkDevice)(uintptr_t)0x3030;
-    check(scheduler.start(fence_device, ci) == VK_SUCCESS,
+    check(start_scheduler(scheduler,fence_device,ci) == VK_SUCCESS,
           "start an independent device for deferred application fence host access");
     VkQueue fence_queue{};
     get_queue(fence_device, 0, 0, &fence_queue);
@@ -598,7 +609,7 @@ int main() {
     group_create.physicalDeviceCount = 2;
     group_create.pPhysicalDevices = physicals;
     ci.pNext = &group_create;
-    check(scheduler.start(group_device, ci) == VK_SUCCESS, "start a two-physical-device scheduler");
+    check(start_scheduler(scheduler,group_device,ci) == VK_SUCCESS, "start a two-physical-device scheduler");
     VkQueue gq{};
     get_queue(group_device, 0, 0, &gq);
     scheduler.add(group_device, gate, 0);
@@ -677,7 +688,7 @@ int main() {
     scheduler.stop(group_device);
     ci.pNext = nullptr;
     auto c = (VkDevice)(uintptr_t)0x30;
-    check(scheduler.start(c, ci) == VK_SUCCESS, "start failure-propagation device");
+    check(start_scheduler(scheduler,c,ci) == VK_SUCCESS, "start failure-propagation device");
     scheduler.add(c, done, 0);
     VkQueue cq{};
     get_queue(c, 0, 0, &cq);
@@ -704,6 +715,7 @@ int main() {
           "logical device loss leaves private native objects to device destruction instead of "
           "freeing pending GPU references");
     submit_result = VK_SUCCESS;
+    check(resolver_valid,"scheduler startup resolves only the explicitly supplied provider and device");
     printf("Timeline scheduler failures: %u\n", failures);
     return failures ? 1 : 0;
 }

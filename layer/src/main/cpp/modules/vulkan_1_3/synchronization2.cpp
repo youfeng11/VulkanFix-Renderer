@@ -1,11 +1,12 @@
 #include "synchronization2.h"
+#include "backend/legacy_synchronization.h"
 #include "driver_loader.h"
 #include "driver_trust.h"
 #include "layer_manager.h"
 #include "native_instance_state.h"
 #include "timeline_scheduler.h"
 #include "volume_attachment.h"
-#include "shader/spirv_extensions.h"
+#include "multiview_commands.h"
 #include "vk_pnext.h"
 #include <string.h>
 #include <strings.h>
@@ -14,110 +15,6 @@
 #include <algorithm>
 
 REGISTER_LAYER_MODULE(Synchronization2Module);
-static bool attachment_sync(VkDevice device) {
-    return LayerManager::get().uses_render_pass_replay(device) &&
-        !(LayerManager::get().get_device_spirv_extensions(device) & vkfix::NativeMaintenance1);
-}
-
-static inline VkPipelineStageFlags stage_flags2_to_stage_flags(VkPipelineStageFlags2 flags2, bool is_dst = false) {
-    // Bits 0..16 match standard VkPipelineStageFlagBits in Vulkan 1.0:
-    // TOP_OF_PIPE (0x1), DRAW_INDIRECT (0x2), VERTEX_INPUT (0x4), VERTEX_SHADER (0x8),
-    // TESSELLATION_CONTROL_SHADER (0x10), TESSELLATION_EVALUATION_SHADER (0x20),
-    // GEOMETRY_SHADER (0x40), FRAGMENT_SHADER (0x80), EARLY_FRAGMENT_TESTS (0x100),
-    // LATE_FRAGMENT_TESTS (0x200), COLOR_ATTACHMENT_OUTPUT (0x400), COMPUTE_SHADER (0x800),
-    // TRANSFER / ALL_TRANSFER (0x1000), BOTTOM_OF_PIPE (0x2000), HOST (0x4000),
-    // ALL_GRAPHICS (0x8000), ALL_COMMANDS (0x10000)
-    VkPipelineStageFlags out = (VkPipelineStageFlags)(flags2 & 0x0001FFFFULL);
-
-    if (flags2 & (VK_PIPELINE_STAGE_2_COPY_BIT |
-                  VK_PIPELINE_STAGE_2_RESOLVE_BIT |
-                  VK_PIPELINE_STAGE_2_BLIT_BIT |
-                  VK_PIPELINE_STAGE_2_CLEAR_BIT |
-                  VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
-                  VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT_KHR)) {
-        out |= VK_PIPELINE_STAGE_TRANSFER_BIT;
-    }
-    if (flags2 & (VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
-                  VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT)) {
-        out |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
-    }
-    if (flags2 & VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT) {
-        out |= (VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
-                VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT |
-                VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT |
-                VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT);
-    }
-    if (flags2 & (VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR |
-                  VK_PIPELINE_STAGE_2_VIDEO_ENCODE_BIT_KHR |
-                  VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
-                  VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
-                  VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
-                  VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
-                  0x000100000000ULL)) {
-        out |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    }
-
-    if (out == 0 && flags2 != 0) {
-        out = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    }
-    return out;
-}
-
-static inline VkAccessFlags access_flags2_to_access_flags(VkAccessFlags2 flags2) {
-    // Bits 0..16 match standard VkAccessFlagBits in Vulkan 1.0
-    VkAccessFlags out = (VkAccessFlags)(flags2 & 0x0001FFFFULL);
-
-    if (flags2 & (VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT)) {
-        out |= VK_ACCESS_SHADER_READ_BIT;
-    }
-    if (flags2 & VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT) {
-        out |= VK_ACCESS_SHADER_WRITE_BIT;
-    }
-    if (flags2 & VK_ACCESS_2_COLOR_ATTACHMENT_READ_NONCOHERENT_BIT_EXT) {
-        out |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
-    }
-    if (flags2 & (VK_ACCESS_2_VIDEO_DECODE_READ_BIT_KHR |
-                  VK_ACCESS_2_VIDEO_ENCODE_READ_BIT_KHR |
-                  VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR)) {
-        out |= VK_ACCESS_MEMORY_READ_BIT;
-    }
-    if (flags2 & (VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR |
-                  VK_ACCESS_2_VIDEO_ENCODE_WRITE_BIT_KHR |
-                  VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR)) {
-        out |= VK_ACCESS_MEMORY_WRITE_BIT;
-    }
-    if (out == 0 && flags2 != 0) {
-        // Fallback for extended 64-bit access flags: check write vs read
-        const VkAccessFlags2 write_mask =
-            VK_ACCESS_2_SHADER_WRITE_BIT |
-            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
-            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
-            VK_ACCESS_2_TRANSFER_WRITE_BIT |
-            VK_ACCESS_2_HOST_WRITE_BIT |
-            VK_ACCESS_2_MEMORY_WRITE_BIT |
-            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-        out = (flags2 & write_mask) ? VK_ACCESS_MEMORY_WRITE_BIT : VK_ACCESS_MEMORY_READ_BIT;
-    }
-    return out;
-}
-
-static inline VkImageLayout sanitize_barrier_layout(VkImageLayout layout, VkImageAspectFlags aspectMask) {
-    // Map synchronization2 generic layouts to standard Vulkan 1.0 layouts
-    if (layout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL) {
-        if (aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
-            return VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-        }
-        return VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    }
-    if (layout == VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL) {
-        if (aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
-            return VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
-        }
-        return VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    }
-    return layout;
-}
-
 Synchronization2Module::Synchronization2Module() {
     LOGI("Initialized Vulkan VK_KHR_synchronization2 & synchronization2 feature emulation module");
 }
@@ -309,13 +206,13 @@ void Synchronization2Module::on_pre_create_device(
             if (!instance) instance = get_last_instance();
             const vkfix::NativeDriverProbes probes(instance, physicalDevice, get_real_instance_proc_addr());
             const auto measurement = probes.measure(vkfix::DriverProbe::Sync2Submit);
-            const bool use_legacy = measurement.verdict == vkfix::DriverProbeVerdict::DefectObserved;
+            const bool use_legacy = vkfix::select_driver_repair(measurement,vkfix::AutomaticRepair::ObservedDefect).enabled;
             uintptr_t routes = use_legacy ? LegacySubmit : 0;
             LOGI("Driver probe synchronization2 submit: %s (%s); prefer legacy=%u",
                  vkfix::driver_probe_verdict_name(measurement.verdict), measurement.detail.c_str(),
                  unsigned(use_legacy));
             const auto events = probes.measure(vkfix::DriverProbe::Sync2Events);
-            const bool use_legacy_reset = events.verdict == vkfix::DriverProbeVerdict::RepairConfirmed;
+            const bool use_legacy_reset = vkfix::use_measured_repair(events,nullptr);
             if (use_legacy_reset) routes |= LegacyReset;
             LOGI("Driver probe synchronization2 events: %s (%s); prefer legacy reset=%u",
                  vkfix::driver_probe_verdict_name(events.verdict), events.detail.c_str(), unsigned(use_legacy_reset));
@@ -376,7 +273,8 @@ bool Synchronization2Module::on_cmd_set_event2(
     const VkDependencyInfo* pDependencyInfo
 ) {
     VkDevice device = LayerManager::get().get_device_for_cmd(commandBuffer);
-    if (is_device_native(device) && !attachment_sync(device)) return false;
+    const auto attachments = LayerManager::get().image_command_policy(device);
+    if (is_device_native(device) && !attachments.legacy_layouts) return false;
 
     static std::atomic<uint64_t> emulated_set_event2{0};
     const uint64_t set_index = emulated_set_event2.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -388,13 +286,13 @@ bool Synchronization2Module::on_cmd_set_event2(
     VkPipelineStageFlags combinedSrc = 0;
     if (pDependencyInfo) {
         for (uint32_t i = 0; i < pDependencyInfo->memoryBarrierCount; ++i) {
-            combinedSrc |= stage_flags2_to_stage_flags(pDependencyInfo->pMemoryBarriers[i].srcStageMask, false);
+            combinedSrc |= vkfix::backend::legacy_stage_mask(pDependencyInfo->pMemoryBarriers[i].srcStageMask);
         }
         for (uint32_t i = 0; i < pDependencyInfo->bufferMemoryBarrierCount; ++i) {
-            combinedSrc |= stage_flags2_to_stage_flags(pDependencyInfo->pBufferMemoryBarriers[i].srcStageMask, false);
+            combinedSrc |= vkfix::backend::legacy_stage_mask(pDependencyInfo->pBufferMemoryBarriers[i].srcStageMask);
         }
         for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; ++i) {
-            combinedSrc |= stage_flags2_to_stage_flags(pDependencyInfo->pImageMemoryBarriers[i].srcStageMask, false);
+            combinedSrc |= vkfix::backend::legacy_stage_mask(pDependencyInfo->pImageMemoryBarriers[i].srcStageMask);
         }
     }
     if (combinedSrc == 0) {
@@ -403,7 +301,7 @@ bool Synchronization2Module::on_cmd_set_event2(
 
     const auto& dt = LayerManager::get().get_dispatch_table(device);
     if (dt.CmdSetEvent) {
-        if (attachment_sync(device)) combinedSrc = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        if (attachments.volume_sync()) combinedSrc = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
         dt.CmdSetEvent(commandBuffer, event, combinedSrc);
     }
     return true;
@@ -415,9 +313,10 @@ bool Synchronization2Module::on_cmd_reset_event2(
     VkPipelineStageFlags2 stageMask
 ) {
     VkDevice device = LayerManager::get().get_device_for_cmd(commandBuffer);
+    const auto attachments = LayerManager::get().image_command_policy(device);
     const auto& dt = LayerManager::get().get_dispatch_table(device);
-    const VkPipelineStageFlags legacy_stage = stage_flags2_to_stage_flags(stageMask, false);
-    if (is_device_native(device) && !attachment_sync(device)) {
+    const VkPipelineStageFlags legacy_stage = vkfix::backend::legacy_stage_mask(stageMask);
+    if (is_device_native(device) && !attachments.volume_sync()) {
         // Only use the measured repair when the stage scope survives exactly.
         if (!prefers_legacy_reset(device) || !dt.CmdResetEvent || !stageMask || legacy_stage != stageMask)
             return false;
@@ -431,7 +330,7 @@ bool Synchronization2Module::on_cmd_reset_event2(
     }
 
     if (dt.CmdResetEvent) {
-        dt.CmdResetEvent(commandBuffer, event, attachment_sync(device) ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT :
+        dt.CmdResetEvent(commandBuffer, event, attachments.volume_sync() ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT :
             legacy_stage ? legacy_stage : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
     }
     return true;
@@ -444,7 +343,8 @@ bool Synchronization2Module::on_cmd_wait_events2(
     const VkDependencyInfo* pDependencyInfos
 ) {
     VkDevice device = LayerManager::get().get_device_for_cmd(commandBuffer);
-    if (is_device_native(device) && !attachment_sync(device)) return false;
+    const auto attachments = LayerManager::get().image_command_policy(device);
+    if (is_device_native(device) && !attachments.legacy_layouts) return false;
 
     if (eventCount == 0 || !pEvents) return true;
 
@@ -504,63 +404,32 @@ bool Synchronization2Module::on_cmd_wait_events2(
     if (pDependencyInfos) {
         for (uint32_t e = 0; e < eventCount; ++e) {
             const auto& dep = pDependencyInfos[e];
-            for (uint32_t i = 0; i < dep.memoryBarrierCount; ++i) {
-                const auto& b = dep.pMemoryBarriers[i];
-                combinedSrc |= stage_flags2_to_stage_flags(b.srcStageMask, false);
-                combinedDst |= stage_flags2_to_stage_flags(b.dstStageMask, true);
-
-                auto& mb = pMemData[curMem++];
-                mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-                mb.pNext = nullptr;
-                mb.srcAccessMask = access_flags2_to_access_flags(b.srcAccessMask);
-                mb.dstAccessMask = access_flags2_to_access_flags(b.dstAccessMask);
-            }
-            for (uint32_t i = 0; i < dep.bufferMemoryBarrierCount; ++i) {
-                const auto& b = dep.pBufferMemoryBarriers[i];
-                combinedSrc |= stage_flags2_to_stage_flags(b.srcStageMask, false);
-                combinedDst |= stage_flags2_to_stage_flags(b.dstStageMask, true);
-
-                auto& bb = pBufData[curBuf++];
-                bb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-                bb.pNext = nullptr;
-                bb.srcAccessMask = access_flags2_to_access_flags(b.srcAccessMask);
-                bb.dstAccessMask = access_flags2_to_access_flags(b.dstAccessMask);
-                bb.srcQueueFamilyIndex = b.srcQueueFamilyIndex;
-                bb.dstQueueFamilyIndex = b.dstQueueFamilyIndex;
-                bb.buffer = b.buffer;
-                bb.offset = b.offset;
-                bb.size = b.size;
-            }
-            for (uint32_t i = 0; i < dep.imageMemoryBarrierCount; ++i) {
-                const auto& b = dep.pImageMemoryBarriers[i];
-                combinedSrc |= stage_flags2_to_stage_flags(b.srcStageMask, false);
-                combinedDst |= stage_flags2_to_stage_flags(b.dstStageMask, true);
-
-                auto& ib = pImgData[curImg++];
-                ib.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                ib.pNext = nullptr;
-                ib.srcAccessMask = access_flags2_to_access_flags(b.srcAccessMask);
-                ib.dstAccessMask = access_flags2_to_access_flags(b.dstAccessMask);
-                ib.oldLayout = sanitize_barrier_layout(b.oldLayout, b.subresourceRange.aspectMask);
-                ib.newLayout = sanitize_barrier_layout(b.newLayout, b.subresourceRange.aspectMask);
-                ib.srcQueueFamilyIndex = b.srcQueueFamilyIndex;
-                ib.dstQueueFamilyIndex = b.dstQueueFamilyIndex;
-                ib.image = b.image;
-                ib.subresourceRange = b.subresourceRange;
-            }
+            vkfix::backend::lower_dependency(dep, pMemData + curMem, pBufData + curBuf,
+                pImgData + curImg, combinedSrc, combinedDst);
+            curMem += dep.memoryBarrierCount;
+            curBuf += dep.bufferMemoryBarrierCount;
+            curImg += dep.imageMemoryBarrierCount;
         }
     }
 
     if (combinedSrc == 0) combinedSrc = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     if (combinedDst == 0) combinedDst = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 
-    if (attachment_sync(device)) {
-        combinedSrc = combinedSrc == VK_PIPELINE_STAGE_HOST_BIT ? combinedSrc : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | (combinedSrc & VK_PIPELINE_STAGE_HOST_BIT);
-        combinedDst = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | (combinedDst & VK_PIPELINE_STAGE_HOST_BIT);
-        for (uint32_t i = 0; i < curImg; ++i) {
-            const auto image = vkfix::MultiviewAttachments::get().acquire_image(device,pImgData[i].image);
-            if (image) vkfix::lower_volume_barrier(*image,pImgData[i]);
+    std::vector<VkImageMemoryBarrier> alias_images;
+    std::vector<VkMemoryBarrier> alias_memory;
+    if (attachments.legacy_layouts) {
+        if (attachments.volume_sync()) {
+            combinedSrc = combinedSrc == VK_PIPELINE_STAGE_HOST_BIT ? combinedSrc : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | (combinedSrc & VK_PIPELINE_STAGE_HOST_BIT);
+            combinedDst = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | (combinedDst & VK_PIPELINE_STAGE_HOST_BIT);
         }
+        VkMemoryBarrier dependency{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        const auto status = vkfix::lower_attachment_barriers(device,curImg,pImgData,alias_images,dependency);
+        if (status != VK_SUCCESS) { vkfix::MultiviewCommands::get().record_error(commandBuffer,status); return true; }
+        if (dependency.srcAccessMask || dependency.dstAccessMask) {
+            if (curMem) alias_memory.assign(pMemData,pMemData + curMem);
+            alias_memory.push_back(dependency); pMemData = alias_memory.data(); curMem = uint32_t(alias_memory.size());
+        }
+        pImgData = alias_images.data(); curImg = uint32_t(alias_images.size());
     }
 
     const auto& dt = LayerManager::get().get_dispatch_table(device);
@@ -588,7 +457,8 @@ bool Synchronization2Module::on_cmd_pipeline_barrier2(
     const VkDependencyInfo* pDependencyInfo
 ) {
     VkDevice device = LayerManager::get().get_device_for_cmd(commandBuffer);
-    if (is_device_native(device) && !attachment_sync(device)) {
+    const auto attachments = LayerManager::get().image_command_policy(device);
+    if (is_device_native(device) && !attachments.legacy_layouts) {
         const auto& dt = LayerManager::get().get_dispatch_table(device);
         if (dt.CmdPipelineBarrier2) {
             return false;
@@ -611,41 +481,12 @@ bool Synchronization2Module::on_cmd_pipeline_barrier2(
         v1MemBarriers = hMemBarriers.data();
     }
 
-    for (uint32_t i = 0; i < pDependencyInfo->memoryBarrierCount; ++i) {
-        const auto& b = pDependencyInfo->pMemoryBarriers[i];
-        combinedSrc |= stage_flags2_to_stage_flags(b.srcStageMask, false);
-        combinedDst |= stage_flags2_to_stage_flags(b.dstStageMask, true);
-
-        auto& mb = v1MemBarriers[i];
-        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        mb.pNext = nullptr;
-        mb.srcAccessMask = access_flags2_to_access_flags(b.srcAccessMask);
-        mb.dstAccessMask = access_flags2_to_access_flags(b.dstAccessMask);
-    }
-
     VkBufferMemoryBarrier sBufBarriers[SBO_LIMIT];
     std::vector<VkBufferMemoryBarrier> hBufBarriers;
     VkBufferMemoryBarrier* v1BufBarriers = sBufBarriers;
     if (pDependencyInfo->bufferMemoryBarrierCount > SBO_LIMIT) {
         hBufBarriers.resize(pDependencyInfo->bufferMemoryBarrierCount);
         v1BufBarriers = hBufBarriers.data();
-    }
-
-    for (uint32_t i = 0; i < pDependencyInfo->bufferMemoryBarrierCount; ++i) {
-        const auto& b = pDependencyInfo->pBufferMemoryBarriers[i];
-        combinedSrc |= stage_flags2_to_stage_flags(b.srcStageMask, false);
-        combinedDst |= stage_flags2_to_stage_flags(b.dstStageMask, true);
-
-        auto& bb = v1BufBarriers[i];
-        bb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-        bb.pNext = nullptr;
-        bb.srcAccessMask = access_flags2_to_access_flags(b.srcAccessMask);
-        bb.dstAccessMask = access_flags2_to_access_flags(b.dstAccessMask);
-        bb.srcQueueFamilyIndex = b.srcQueueFamilyIndex;
-        bb.dstQueueFamilyIndex = b.dstQueueFamilyIndex;
-        bb.buffer = b.buffer;
-        bb.offset = b.offset;
-        bb.size = b.size;
     }
 
     VkImageMemoryBarrier sImgBarriers[SBO_LIMIT];
@@ -656,24 +497,9 @@ bool Synchronization2Module::on_cmd_pipeline_barrier2(
         v1ImgBarriers = hImgBarriers.data();
     }
 
-    for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; ++i) {
-        const auto& b = pDependencyInfo->pImageMemoryBarriers[i];
-        combinedSrc |= stage_flags2_to_stage_flags(b.srcStageMask, false);
-        combinedDst |= stage_flags2_to_stage_flags(b.dstStageMask, true);
 
-        auto& ib = v1ImgBarriers[i];
-        ib.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        ib.pNext = nullptr;
-        ib.srcAccessMask = access_flags2_to_access_flags(b.srcAccessMask);
-        ib.dstAccessMask = access_flags2_to_access_flags(b.dstAccessMask);
-        ib.oldLayout = sanitize_barrier_layout(b.oldLayout, b.subresourceRange.aspectMask);
-        ib.newLayout = sanitize_barrier_layout(b.newLayout, b.subresourceRange.aspectMask);
-        ib.srcQueueFamilyIndex = b.srcQueueFamilyIndex;
-        ib.dstQueueFamilyIndex = b.dstQueueFamilyIndex;
-        ib.image = b.image;
-        ib.subresourceRange = b.subresourceRange;
-    }
-
+    vkfix::backend::lower_dependency(*pDependencyInfo, v1MemBarriers, v1BufBarriers,
+        v1ImgBarriers, combinedSrc, combinedDst);
     if (combinedSrc == 0) combinedSrc = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     if (combinedDst == 0) combinedDst = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 
@@ -701,7 +527,7 @@ bool Synchronization2Module::on_cmd_pipeline_barrier2(
 
     const auto& dt = LayerManager::get().get_dispatch_table(device);
     if (dt.CmdPipelineBarrier) {
-        if (attachment_sync(device)) {
+        if (attachments.legacy_layouts) {
             LayerManager::get().dispatch_cmd_pipeline_barrier(commandBuffer,combinedSrc,combinedDst,pDependencyInfo->dependencyFlags,
                 pDependencyInfo->memoryBarrierCount,v1MemBarriers,pDependencyInfo->bufferMemoryBarrierCount,v1BufBarriers,
                 pDependencyInfo->imageMemoryBarrierCount,v1ImgBarriers);
@@ -739,7 +565,7 @@ bool Synchronization2Module::on_cmd_write_timestamp2(
              static_cast<unsigned long long>(ts_index));
     }
 
-    VkPipelineStageFlags flags = stage_flags2_to_stage_flags(stage, false);
+    VkPipelineStageFlags flags = vkfix::backend::legacy_stage_mask(stage);
     VkPipelineStageFlagBits singleStage = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
     if (flags & VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT) singleStage = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
     else if (flags & VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT) singleStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -772,7 +598,7 @@ static bool can_use_legacy_submit(uint32_t count, const VkSubmitInfo2 *submits) 
         for (uint32_t i = 0; i < batch.waitSemaphoreInfoCount; ++i) {
             const auto &wait = batch.pWaitSemaphoreInfos[i];
             if (wait.pNext || wait.deviceIndex || !wait.stageMask ||
-                stage_flags2_to_stage_flags(wait.stageMask) != wait.stageMask) return false;
+                vkfix::backend::legacy_stage_mask(wait.stageMask) != wait.stageMask) return false;
         }
         for (uint32_t i = 0; i < batch.signalSemaphoreInfoCount; ++i) {
             const auto &signal = batch.pSignalSemaphoreInfos[i];
@@ -848,7 +674,7 @@ bool Synchronization2Module::on_queue_submit2(
             for (uint32_t i = 0; i < sub2.waitSemaphoreInfoCount; ++i) {
                 const auto& w = sub2.pWaitSemaphoreInfos[i];
                 storage.waitSemaphores.push_back(w.semaphore);
-                VkPipelineStageFlags stage = stage_flags2_to_stage_flags(w.stageMask, true);
+                VkPipelineStageFlags stage = vkfix::backend::legacy_stage_mask(w.stageMask);
                 if (stage == 0) stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
                 storage.waitDstStageMask.push_back(stage);
                 storage.waitValues.push_back(w.value);

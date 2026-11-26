@@ -20,6 +20,7 @@ public:
                   bool specialize_at_pipeline = false, bool select_view_at_pipeline = false);
     void forget(VkDevice, VkShaderModule);
     void forget_device(VkDevice);
+    std::shared_ptr<const std::vector<uint32_t>> acquire_stage(VkDevice, const VkPipelineShaderStageCreateInfo&) const;
     bool copy(VkDevice, VkShaderModule, std::vector<uint32_t> &) const;
     std::shared_ptr<const std::vector<uint32_t>> acquire(VkDevice, VkShaderModule) const;
     std::shared_ptr<const std::vector<uint32_t>> acquire_deferred(VkDevice, VkShaderModule) const;

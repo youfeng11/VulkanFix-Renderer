@@ -300,6 +300,7 @@ void run(VkPhysicalDevice physical, uint32_t family, bool secondary) {
         push[2] = 0; offset = 0; // Host source arrays must be owned by capture.
         auto draw = p.dev<PFN_vkCmdDraw>("vkCmdDraw"); commands.capture(target,false,[=] { return [=](VkCommandBuffer native,uint32_t) { draw(native,3,1,0,0); return VK_SUCCESS; }; });
     };
+    auto completed_views = std::make_shared<uint32_t>(0);
     if (secondary) {
         VkCommandPoolCreateInfo ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; ci.queueFamilyIndex = family;
         VkCommandPool pool{}; check(p.dev<PFN_vkCreateCommandPool>("vkCreateCommandPool")(p.device,&ci,nullptr,&pool),"secondary pool");
@@ -309,11 +310,18 @@ void run(VkPhysicalDevice physical, uint32_t family, bool secondary) {
         VkCommandBufferInheritanceInfo inherited{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO}; inherited.renderPass = pass;
         begin.flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT; begin.pInheritanceInfo = &inherited;
         check(p.dev<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(child,&begin),"secondary begin"); check(commands.begin(p.device,child,pool,begin,false,callbacks),"secondary capture");
-        body(child); check(p.dev<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(child),"secondary end"); commands.execute(cmd,1,&child);
+        body(child); check(p.dev<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(child),"secondary end"); commands.execute(cmd,1,&child,
+            [completed_views,cmd](VkCommandBuffer target,uint32_t selected) {
+                if (target != cmd || selected >= 32) return VK_ERROR_UNKNOWN;
+                *completed_views |= 1u << selected;
+                return VK_SUCCESS;
+            });
     } else body(cmd);
     MultiviewPipelineLayouts::get().forget(p.device,layout);
     p.dev<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(p.device,layout,nullptr); *source_layout = VK_NULL_HANDLE;
     commands.end_pass(cmd); check(commands.error(cmd),"replay");
+    if (secondary && !ordinary && *completed_views != mask)
+        throw std::runtime_error("secondary execution boundary did not replay for every active view");
     if (input_attachments && shadow_binds != (ordinary ? 1 : 2)) throw std::runtime_error("not all views bound a verified native input slice");
     for (uint32_t layer = 0; layer < 8; ++layer) {
         transition.oldLayout = (ordinary ? layer >= 1 : layer == 3 || layer == 5) ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;

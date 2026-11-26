@@ -2,20 +2,15 @@
 #define SWAPCHAIN_H
 
 #include "extension_module_base.h"
+#include "runtime/emulated_swapchains.h"
 #include <android/native_window.h>
 #include <vector>
-#include <unordered_map>
-#include <mutex>
-#include <memory>
+#include "runtime/android_surfaces.h"
 
 class SwapchainModule : public ExtensionModuleBase {
 public:
     SwapchainModule();
-    ~SwapchainModule() override;
-
-    void on_enumerate_device_extensions(
-        VkPhysicalDevice physicalDevice,
-        std::vector<VkExtensionProperties>& extensions) override;
+    bool is_synthetic_surface(VkInstance, VkSurfaceKHR) override;
 
     bool on_create_swapchain(
         VkDevice device,
@@ -46,7 +41,7 @@ public:
         VkResult& outResult) override;
 
     bool on_queue_present(
-        VkQueue queue,
+        VkDevice device, VkQueue queue,
         const VkPresentInfoKHR* pPresentInfo,
         VkResult& outResult) override;
 
@@ -89,48 +84,8 @@ public:
         VkSurfaceKHR surface,
         const VkAllocationCallbacks* pAllocator) override;
 
-    void on_post_create_device(
-        VkPhysicalDevice physicalDevice,
-        VkDevice device,
-        VkResult result,
-        void* pUserData) override;
-
-    void on_destroy_device(VkDevice device) override;
-
-protected:
-    bool query_native_support(VkPhysicalDevice physDev) override;
-
 private:
-    struct EmulatedImage {
-        VkImage image = VK_NULL_HANDLE;
-        VkDeviceMemory memory = VK_NULL_HANDLE;
-    };
-
-    struct EmulatedSwapchain {
-        VkDevice device = VK_NULL_HANDLE;
-        VkSurfaceKHR surface = VK_NULL_HANDLE;
-        uint32_t width = 0;
-        uint32_t height = 0;
-        VkFormat format = VK_FORMAT_UNDEFINED;
-        std::vector<EmulatedImage> images;
-        uint32_t nextImageIndex = 0;
-        ANativeWindow* window = nullptr;
-
-        // Presentation readback resources
-        VkCommandPool cmdPool = VK_NULL_HANDLE;
-        VkCommandBuffer cmdBuffer = VK_NULL_HANDLE;
-        VkBuffer readbackBuffer = VK_NULL_HANDLE;
-        VkDeviceMemory readbackMemory = VK_NULL_HANDLE;
-        VkDeviceSize readbackSize = 0;
-        void* mappedData = nullptr;
-    };
-
-    uint32_t find_memory_type(VkDevice device, uint32_t typeFilter, VkMemoryPropertyFlags properties);
-
-    std::mutex m_mutex;
-    std::unordered_map<uint64_t, VkPhysicalDevice> m_device_phys;
-    std::unordered_map<uint64_t, ANativeWindow*> m_surface_windows;
-    std::unordered_map<uint64_t, std::shared_ptr<EmulatedSwapchain>> m_swapchains;
+    vkfix::runtime::AndroidSurfaces surfaces_;
+    vkfix::runtime::EmulatedSwapchains emulated_;
 };
-
-#endif // SWAPCHAIN_H
+#endif

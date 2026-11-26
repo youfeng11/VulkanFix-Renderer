@@ -1,28 +1,21 @@
 #pragma once
 #include <vulkan/vulkan.h>
+#include "policy/driver_repairs.h"
 #include <array>
 #include <cstdint>
 #include <functional>
 #include <future>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
 
 namespace vkfix {
 // Trust is per defect, never a blanket verdict about a GPU vendor.
-enum class DriverProbeVerdict { Healthy, RepairConfirmed, DefectObserved, Inconclusive };
-struct DriverProbeAssessment {
-    DriverProbeVerdict verdict = DriverProbeVerdict::Inconclusive;
-    std::string detail = "not measured";
-};
 // A failed control does not establish a driver defect or authorize a repair.
 DriverProbeAssessment assess_driver_probe(bool control_before, bool subject,
                                          bool control_after);
-bool use_measured_repair(const DriverProbeAssessment &, const char *override_value);
-// A missing/failed pressure measurement retains bounded rendering. This is a
-// conservative fallback, not a claim that an unmeasured device is defective.
-bool use_bounded_tiler_guard(const DriverProbeAssessment &,const char *override_value);
 const char *driver_probe_verdict_name(DriverProbeVerdict);
 
 struct DriverIdentity {
@@ -39,7 +32,7 @@ struct DriverIdentityHash { size_t operator()(const DriverIdentity &) const; };
 class DriverTrustCache {
 public:
     explicit DriverTrustCache(size_t capacity = 32) : capacity_(capacity) {}
-    DriverProbeAssessment get(const DriverIdentity &, const std::function<DriverProbeAssessment()> &);
+    DriverProbeAssessment get(const DriverIdentity &, const std::function<DriverProbeAssessment()> &, bool refresh = false);
     size_t size() const;
 private:
     struct Entry {
@@ -53,17 +46,13 @@ private:
     std::unordered_map<DriverIdentity, Entry, DriverIdentityHash> entries_;
 };
 
-enum class DriverProbe { SamplerAliases, LargeUniform, PushDescriptor, TilerBudget, MsaaArrayResolve,
-                         CrossFormatImageSlices, RasterizerDiscardState, StorageArrayStatic, StorageArrayDynamic,
-                         DepthStencilResolve, E5BufferTransfer, E5ImageTransfer, Queue2,
-                         TimelineQueue, Sync2Events, Sync2Submit, TimestampQueries, HostQueryReset, Count };
-
 // Resolve the raw driver identity once. Measure and cache each behavior
 // independently so an extension query only runs the probe it depends on.
 class NativeDriverProbes {
 public:
     NativeDriverProbes(VkInstance, VkPhysicalDevice, PFN_vkGetInstanceProcAddr);
-    DriverProbeAssessment measure(DriverProbe) const;
+    DriverProbeAssessment measure(DriverProbe, bool refresh = false) const;
+    std::optional<DriverProbeAssessment> cached(DriverProbe) const;
     std::string worker_identity() const;
 private:
     VkInstance instance_;
@@ -71,6 +60,8 @@ private:
     PFN_vkGetInstanceProcAddr gipa_;
     VkPhysicalDeviceProperties properties_{};
     DriverIdentity identity_;
+    std::string provider_;
+    DriverProbeAssessment measure_uncached(DriverProbe) const;
     bool valid_ = false;
 };
 } // namespace vkfix

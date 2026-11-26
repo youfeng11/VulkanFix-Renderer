@@ -90,6 +90,8 @@ static VKAPI_ATTR VkDeviceAddress VKAPI_CALL address(VkDevice, const VkBufferDev
 static VKAPI_ATTR void VKAPI_CALL draw_a(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t) {}
 static VKAPI_ATTR void VKAPI_CALL draw_b(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t) {}
 
+void* surface_owner_test_proc(VkInstance, const char*);
+void* emulated_swapchain_test_proc(VkDevice, const char*);
 extern "C" {
 void init_real_vulkan() {}
 void register_vulkan_ptr() {}
@@ -103,7 +105,9 @@ PFN_vkGetInstanceProcAddr get_real_instance_proc_addr() {
 PFN_vkGetDeviceProcAddr get_real_device_proc_addr() {
     return nullptr;
 }
-void *get_real_proc(VkInstance, VkDevice, const char *name) {
+void *get_real_proc(VkInstance instance, VkDevice device, const char *name) {
+    if (auto proc = surface_owner_test_proc(instance, name)) return proc;
+    if (auto proc = emulated_swapchain_test_proc(device, name)) return proc;
     if (auto mock = core11_pipeline_mock_proc(name)) return mock;
     if (auto mock = core11_mock_proc(name)) return mock;
     if (auto mock = core11_native_routes_mock_proc(name)) return mock;
@@ -348,11 +352,11 @@ static void test_addresses(VkPhysicalDevice phys, VkDevice device) {
     VkBufferDeviceAddressInfo info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
     info.buffer = (VkBuffer)(uintptr_t)0x5678;
     VkDeviceAddress out = 1;
-    module.on_get_buffer_device_address(device, &info, out);
+    out = LayerManager::get().dispatch_get_buffer_device_address(device, &info);
     check(out == 0, "missing address implementation returns zero, never a buffer handle");
     native_address = true;
-    LayerManager::get().init_device_dispatch_table(device);
-    module.on_get_buffer_device_address(device, &info, out);
+    LayerManager::get().init_device_dispatch_table(device,VK_API_VERSION_1_2);
+    out = LayerManager::get().dispatch_get_buffer_device_address(device, &info);
     check(out == 0x12340000, "real address implementation is forwarded");
     native_address = false;
 }
@@ -506,6 +510,26 @@ OpFunctionEnd
           "reject truncated shader before driver submission");
 }
 
+void run_image_resource_runtime_regressions(void (*check)(bool,const char*));
+void run_memory_resource_runtime_regressions(void (*check)(bool,const char*));
+void run_descriptor_resource_runtime_regressions(void (*check)(bool,const char*));
+void run_shader_resource_runtime_regressions(void (*check)(bool,const char*));
+void run_command_resource_runtime_regressions(void (*check)(bool,const char*));
+void run_queue_execution_runtime_regressions(void (*check)(bool,const char*));
+void run_draw_command_runtime_regressions(void (*check)(bool,const char*));
+void run_binding_command_runtime_regressions(void (*check)(bool,const char*));
+void run_image_command_runtime_regressions(void (*check)(bool,const char*));
+void run_rendering_runtime_regressions(void (*check)(bool,const char*));
+void run_imageless_runtime_regressions(void (*check)(bool,const char*));
+void run_device_lifecycle_runtime_regressions(void (*check)(bool,const char*));
+void run_physical_query_runtime_regressions(void (*check)(bool,const char*));
+void run_auxiliary_resource_runtime_regressions(void (*check)(bool,const char*));
+void run_instance_lifecycle_runtime_regressions(void (*check)(bool,const char*));
+void run_presentation_runtime_regressions(void (*check)(bool,const char*));
+void run_device_address_runtime_regressions(void (*check)(bool,const char*));
+void run_resource_query_runtime_regressions(void (*check)(bool,const char*));
+void run_command_scope_runtime_regressions(void (*check)(bool,const char*));
+
 int main() {
     setenv("VULKAN_FIX_LOG_PATH", "/dev/null", 1);
     run_device_routing_regressions(check);
@@ -515,6 +539,25 @@ int main() {
     run_core11_regressions(check);
     run_core11_native_routes_regressions(check);
     run_core11_pipeline_regressions(check);
+    run_image_resource_runtime_regressions(check);
+    run_memory_resource_runtime_regressions(check);
+    run_descriptor_resource_runtime_regressions(check);
+    run_shader_resource_runtime_regressions(check);
+    run_command_resource_runtime_regressions(check);
+    run_queue_execution_runtime_regressions(check);
+    run_draw_command_runtime_regressions(check);
+    run_binding_command_runtime_regressions(check);
+    run_image_command_runtime_regressions(check);
+    run_rendering_runtime_regressions(check);
+    run_imageless_runtime_regressions(check);
+    run_device_lifecycle_runtime_regressions(check);
+    run_physical_query_runtime_regressions(check);
+    run_auxiliary_resource_runtime_regressions(check);
+    run_instance_lifecycle_runtime_regressions(check);
+    run_presentation_runtime_regressions(check);
+    run_device_address_runtime_regressions(check);
+    run_resource_query_runtime_regressions(check);
+    run_command_scope_runtime_regressions(check);
     const auto phys = (VkPhysicalDevice)(uintptr_t)0x100;
     const auto device = (VkDevice)(uintptr_t)0x1000;
     test_atomics(phys);

@@ -56,7 +56,7 @@ void DiscardStateRepair::configure_device(VkInstance instance, VkPhysicalDevice 
         const NativeDriverProbes probes(instance, physical, gipa);
         const auto result = probes.measure(DriverProbe::RasterizerDiscardState);
         LOGI("Driver probe rasterizer discard state: %s (%s)", driver_probe_verdict_name(result.verdict), result.detail.c_str());
-        if (result.verdict != DriverProbeVerdict::RepairConfirmed) return;
+        if (!use_measured_repair(result,nullptr)) return;
         VkPhysicalDeviceProperties limits{};
         properties(physical, &limits);
         enable(device, limits.limits.maxViewports);

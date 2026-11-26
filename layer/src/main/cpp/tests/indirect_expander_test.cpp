@@ -1,4 +1,4 @@
-﻿#include "modules/vulkan_1_2/indirect_count_shader.h"
+#include "indirect_count_shader.h"
 
 #include <spirv-tools/libspirv.h>
 #include <spirv-tools/libspirv.hpp>

@@ -1,5 +1,6 @@
 #pragma once
 #include "multiview_attachments.h"
+#include "shader/storage_image_swizzle.h"
 #include <set>
 
 namespace vkfix {
@@ -23,6 +24,7 @@ struct MultiviewDescriptorSet {
     VkDescriptorPool pool{};
     std::shared_ptr<const MultiviewDescriptorLayout> layout;
     std::map<uint32_t, std::vector<Input>> inputs;
+    std::map<uint32_t, std::vector<Input>> storage;
     std::vector<VkDescriptorImageInfo> image_scratch;
     uint64_t revision = 0;
     bool alive = true, core_only = true, tracked = true;
@@ -49,6 +51,8 @@ public:
     void forget_template(VkDevice, VkDescriptorUpdateTemplate);
     void update_template(VkDevice, VkDescriptorSet, VkDescriptorUpdateTemplate, const void*);
     void forget_device(VkDevice);
+    VkResult storage_swizzles(VkDevice, const std::vector<VkDescriptorSet>&,
+                             std::vector<StorageImageSwizzle>&);
 private:
     friend class MultiviewDescriptorArena;
     struct Less {
@@ -57,7 +61,8 @@ private:
         }
     };
     struct Template { std::vector<VkDescriptorUpdateTemplateEntry> entries; };
-    void write_locked(VkDevice, MultiviewDescriptorSet&, uint32_t binding, uint32_t element,
+    void write_locked(VkDevice, MultiviewDescriptorSet&, std::map<uint32_t,std::vector<MultiviewDescriptorSet::Input>>&,
+        uint32_t binding, uint32_t element,
         uint32_t count, const VkDescriptorImageInfo*, size_t stride);
     static void revised(MultiviewDescriptorSet&);
     void retire_locked(const std::shared_ptr<MultiviewDescriptorSet>&);

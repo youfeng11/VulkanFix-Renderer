@@ -234,6 +234,48 @@ int main() {
         }
     }
     unsetenv("VKFIX_CORE11_QUERY_FORMAT_MODE");
+    auto last_image_flags = (uint32_t(*)())dlsym(driver,"core11_query_last_image_flags");
+    auto image_legacy = load<PFN_vkGetPhysicalDeviceImageFormatProperties>(gipa,a,"vkGetPhysicalDeviceImageFormatProperties","");
+    if (!last_image_flags || !image_legacy) return 1;
+    for (const char* mode : {"legacy","native-khr","enum-error"}) {
+        setenv("VKFIX_CORE11_QUERY_IMAGE_M2",mode,1);
+        const bool native = (selected_route && !strcmp(selected_route,"core")) || !strcmp(mode,"native-khr");
+        const auto expected_status = !native && !strcmp(mode,"enum-error") ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_SUCCESS;
+        VkImageFormatProperties result{};
+        const auto flags = VK_IMAGE_CREATE_EXTENDED_USAGE_BIT | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        const auto status = image_legacy(physical,VK_FORMAT_R8G8B8A8_UNORM,VK_IMAGE_TYPE_2D,VK_IMAGE_TILING_OPTIMAL,VK_IMAGE_USAGE_SAMPLED_BIT,flags,&result);
+        check(status == expected_status && (status != VK_SUCCESS || (result.maxExtent.width == 129 &&
+            last_image_flags() == (native ? flags : VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT))),
+            "extended usage legacy query strips only an unavailable M2 flag and propagates enumeration failures");
+        if (!native && !strcmp(mode,"legacy")) {
+            result.maxExtent.width = 0xbeef;
+            check(image_legacy(physical,VK_FORMAT_R8G8B8A8_UNORM,VK_IMAGE_TYPE_2D,VK_IMAGE_TILING_OPTIMAL,VK_IMAGE_USAGE_STORAGE_BIT,
+                flags,&result) == VK_ERROR_FORMAT_NOT_SUPPORTED && !result.maxExtent.width,
+                "an unsupported base-format usage is not authorized by stripping EXTENDED_USAGE and zeroes the output payload");
+        }
+        for (const char* suffix : {"","KHR"}) {
+            auto query = load<PFN_vkGetPhysicalDeviceImageFormatProperties2>(gipa,a,"vkGetPhysicalDeviceImageFormatProperties2",suffix);
+            if (!query) return 1;
+            VkPhysicalDeviceImageFormatInfo2 input{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2};
+            input.format = VK_FORMAT_R8G8B8A8_UNORM; input.type = VK_IMAGE_TYPE_2D; input.tiling = VK_IMAGE_TILING_OPTIMAL;
+            input.usage = VK_IMAGE_USAGE_SAMPLED_BIT; input.flags = flags;
+            VkImageFormatProperties2 output{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+            const auto value = query(physical,&input,&output);
+            check(value == expected_status && input.flags == flags && (value != VK_SUCCESS ||
+                (output.imageFormatProperties.maxExtent.width == 129 &&
+                 last_image_flags() == (native ? flags : VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT))),
+                "Core/KHR image queries share M2 lowering, preserve the caller's flags and respect native support");
+            if (!native && !strcmp(mode,"legacy")) {
+                VkSamplerYcbcrConversionImageFormatProperties sentinel{VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_IMAGE_FORMAT_PROPERTIES};
+                sentinel.combinedImageSamplerDescriptorCount = 777; output.pNext = &sentinel;
+                input.usage = VK_IMAGE_USAGE_STORAGE_BIT; output.imageFormatProperties.maxExtent.width = 0xbeef;
+                check(query(physical,&input,&output) == VK_ERROR_FORMAT_NOT_SUPPORTED && !output.imageFormatProperties.maxExtent.width &&
+                    output.pNext == &sentinel && sentinel.combinedImageSamplerDescriptorCount == 777 && input.flags == flags,
+                    "unsupported extended Core/KHR image queries zero only their payload and preserve the pNext chain");
+            }
+        }
+    }
+    unsetenv("VKFIX_CORE11_QUERY_IMAGE_M2");
     check(mismatches() == 0, "all native query dispatches use the physical device's owning instance");
     auto destroy = (PFN_vkDestroyInstance)gipa(a, "vkDestroyInstance");
     destroy(b, nullptr); destroy(a, nullptr);

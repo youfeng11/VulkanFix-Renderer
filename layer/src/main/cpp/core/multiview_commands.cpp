@@ -1,4 +1,5 @@
 #include "multiview_commands.h"
+#include "pipe/command_replay.h"
 #include "multiview_pipeline_layouts.h"
 #include "layout_compat.h"
 #include "volume_attachment.h"
@@ -28,14 +29,7 @@ struct MultiviewCommands::Recording {
             for (const auto& binding : bindings) binding.second->release();
         }
     };
-    struct Action {
-        bool state; Replay replay; bool split = false;
-        Replay within; // Equivalent in-subpass operation when a query is active.
-        int query_delta = 0;
-        VkQueryPool query_pool = VK_NULL_HANDLE;
-        uint32_t query_index = 0;
-        Replay cleanup;
-    };
+    using Action = pipe::RecordedCommand;
     std::mutex mutex;
     VkDevice device;
     VkCommandPool pool;
@@ -52,6 +46,17 @@ struct MultiviewCommands::Recording {
     std::vector<std::vector<VkImageMemoryBarrier>> subpass_transitions;
     std::vector<std::vector<VkImageMemoryBarrier>> post_subpass_transitions;
     std::vector<uint32_t> manual_layouts;
+    std::vector<uint32_t> linear_attachments;
+    struct AliasInitialization {
+        MultiviewPassPlan::InitialScope source;
+        std::vector<VkImageMemoryBarrier> barriers;
+    };
+    std::vector<std::vector<AliasInitialization>> alias_initializations;
+    struct AliasDependency {
+        VkPipelineStageFlags src, dst;
+        VkMemoryBarrier memory{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    };
+    std::vector<std::vector<AliasDependency>> alias_incoming, alias_outgoing;
     bool alias_dependencies = false;
     std::optional<VkDeviceGroupRenderPassBeginInfo> group;
     std::vector<VkRect2D> device_areas;
@@ -151,7 +156,32 @@ struct MultiviewCommands::Recording {
                 initial = LayoutCompat::sanitize(initial); final = LayoutCompat::sanitize(final);
             }
             const auto mask = plan->all_views & ~used;
-            if (attachments[a] && attachments[a]->image() && attachments[a]->image()->type == VK_IMAGE_TYPE_3D && used) {
+            const auto image = attachments[a] ? attachments[a]->image() : nullptr;
+            if (image && image->linear_aliases) {
+                linear_attachments.push_back(a);
+                // Once initialized, every backing stays GENERAL. Logical
+                // attachment layout changes add no native transition; their
+                // declared subpass dependencies already supply availability.
+                if (initial != VK_IMAGE_LAYOUT_UNDEFINED && initial != VK_IMAGE_LAYOUT_PREINITIALIZED) continue;
+                alias_initializations.resize(plan->subpasses.size());
+                for (uint32_t s = 0; s < plan->subpasses.size(); ++s) {
+                    uint32_t first_views = s == 0 ? mask : 0;
+                    for (uint32_t view = 0; view < 32; ++view)
+                        if (plan->lifetimes[a].first[view] == s) first_views |= uint32_t(1) << view;
+                    if (!first_views) continue;
+                    AliasInitialization init; init.source = plan->initial_alias_scope(a,s);
+                    if (initial == VK_IMAGE_LAYOUT_PREINITIALIZED) {
+                        init.source.stages |= VK_PIPELINE_STAGE_HOST_BIT; init.source.access |= VK_ACCESS_HOST_WRITE_BIT;
+                    }
+                    const auto status = attachments[a]->layout_barriers(first_views,false,initial,VK_IMAGE_LAYOUT_GENERAL,
+                        init.barriers,plan->multiview ? 0 : framebuffer->layers());
+                    if (status != VK_SUCCESS) { fail(status); return; }
+                    for (auto& barrier : init.barriers) barrier.srcAccessMask = init.source.access;
+                    alias_initializations[s].push_back(std::move(init));
+                }
+                continue;
+            }
+            if (image && image->type == VK_IMAGE_TYPE_3D && used) {
                 manual_layouts.push_back(a);
                 subpass_transitions.resize(plan->subpasses.size());
                 post_subpass_transitions.resize(plan->subpasses.size());
@@ -160,14 +190,16 @@ struct MultiviewCommands::Recording {
                     auto next = plan->attachment_layout(a, s);
                     if (next == VK_IMAGE_LAYOUT_UNDEFINED) continue;
                     if (LayoutCompat::get().is_emulated(device)) next = LayoutCompat::sanitize(next);
-                    const auto status = attachments[a]->layout_barriers(plan->all_views, false, previous, next, subpass_transitions[s]);
+                    const auto status = attachments[a]->layout_barriers(plan->all_views, false, previous, next, subpass_transitions[s],
+                        plan->multiview ? 0 : framebuffer->layers());
                     if (status != VK_SUCCESS) { fail(status); return; }
                     previous = next;
                 }
                 // Finish before a later subpass can reuse an alias. Deferring
                 // this transition to logical pass end would overwrite the
                 // later alias's layout using this attachment's stale layout.
-                const auto status = attachments[a]->layout_barriers(plan->all_views, false, previous, final, post_subpass_transitions[last_usage]);
+                const auto status = attachments[a]->layout_barriers(plan->all_views, false, previous, final, post_subpass_transitions[last_usage],
+                    plan->multiview ? 0 : framebuffer->layers());
                 if (status != VK_SUCCESS) { fail(status); return; }
                 continue;
             }
@@ -177,11 +209,57 @@ struct MultiviewCommands::Recording {
                 plan->multiview ? 0 : framebuffer->layers());
             if (status != VK_SUCCESS) { fail(status); return; }
         }
+        if (!linear_attachments.empty()) prepare_alias_dependencies();
         const auto any = [](const auto& batches) {
             return std::any_of(batches.begin(), batches.end(), [](const auto& barriers) { return !barriers.empty(); });
         };
-        if (!callbacks.barrier && (alias_dependencies || !final_transitions.empty() || any(subpass_transitions) || any(post_subpass_transitions)))
+        if (!callbacks.barrier && (alias_dependencies || any(alias_initializations) || any(alias_incoming) || any(alias_outgoing) ||
+            !final_transitions.empty() || any(subpass_transitions) || any(post_subpass_transitions)))
             fail(VK_ERROR_INITIALIZATION_FAILED);
+    }
+    void prepare_alias_dependencies() {
+        const auto plan = pass->plan();
+        alias_incoming.resize(plan->subpasses.size()); alias_outgoing.resize(plan->subpasses.size());
+        auto append = [](auto& batch, VkPipelineStageFlags src, VkPipelineStageFlags dst, VkAccessFlags src_access, VkAccessFlags dst_access) {
+            if (!src_access && !dst_access) return;
+            src = MultiviewPassPlan::dependency_stages(src); dst = MultiviewPassPlan::dependency_stages(dst);
+            for (const auto& existing : batch) if (existing.src == src && existing.dst == dst &&
+                existing.memory.srcAccessMask == src_access && existing.memory.dstAccessMask == dst_access) return;
+            AliasDependency dependency{src ? src : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,dst ? dst : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT};
+            dependency.memory.srcAccessMask = src_access; dependency.memory.dstAccessMask = dst_access; batch.push_back(dependency);
+        };
+        // A native subpass dependency treats attachment accesses as image
+        // dependencies. Logical views may use different native aliases, so
+        // also express its memory scopes globally without inventing stages.
+        for (const auto& dependency : plan->dependencies) {
+            const auto& d = dependency.info; if (d.srcSubpass == d.dstSubpass) continue;
+            auto& batch = d.dstSubpass == VK_SUBPASS_EXTERNAL ? alias_outgoing.at(d.srcSubpass) : alias_incoming.at(d.dstSubpass);
+            append(batch,d.srcStageMask,d.dstStageMask,d.srcAccessMask,d.dstAccessMask);
+        }
+        for (auto attachment : linear_attachments) for (uint32_t view = 0; view < 32; ++view) {
+            const auto first = plan->lifetimes[attachment].first[view], last = plan->lifetimes[attachment].last[view];
+            if (first == VK_SUBPASS_EXTERNAL) continue;
+            const auto& description = plan->attachments[attachment];
+            const auto external = [&](bool incoming, uint32_t s) {
+                return std::any_of(plan->dependencies.begin(),plan->dependencies.end(),[&](const auto& dependency) {
+                    const auto& d = dependency.info;
+                    return incoming ? d.srcSubpass == VK_SUBPASS_EXTERNAL && d.dstSubpass == s :
+                        d.srcSubpass == s && d.dstSubpass == VK_SUBPASS_EXTERNAL;
+                });
+            };
+            // These implicit dependencies disappear from the native pass
+            // when every layout is GENERAL; retain their memory operations.
+            if (description.initialLayout != plan->attachment_layout(attachment,first) && !external(true,first))
+                append(alias_incoming[first],VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,0,
+                    VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+            if (description.finalLayout != plan->attachment_layout(attachment,last) && !external(false,last))
+                append(alias_outgoing[last],VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,0);
+        }
+    }
+    void emit_alias_dependencies(VkCommandBuffer cmd, const std::vector<std::vector<AliasDependency>>& batches) {
+        if (batches.empty()) return;
+        for (const auto& dependency : batches.at(subpass))
+            callbacks.barrier(cmd,dependency.src,dependency.dst,0,1,&dependency.memory,0,nullptr,0,nullptr);
     }
     void emit_transitions(VkCommandBuffer cmd, const std::vector<VkImageMemoryBarrier>& barriers) {
         if (error != VK_SUCCESS || barriers.empty()) return;
@@ -193,6 +271,7 @@ struct MultiviewCommands::Recording {
     }
     void finish_subpass(VkCommandBuffer cmd) {
         if (error != VK_SUCCESS) return;
+        emit_alias_dependencies(cmd,alias_outgoing);
         if (!post_subpass_transitions.empty()) emit_transitions(cmd, post_subpass_transitions.at(subpass));
         if (alias_dependencies) {
             // Distinct images may alias the same bound device memory. A global
@@ -208,33 +287,7 @@ struct MultiviewCommands::Recording {
     VkResult replay(VkCommandBuffer cmd, uint32_t view, size_t begin, size_t end) {
         if (!alive) return VK_ERROR_FEATURE_NOT_PRESENT;
         if (error != VK_SUCCESS) return error;
-        // Restore the logical state at a continuation boundary for this view.
-        // A preceding view may have left different native state behind.
-        std::vector<const Action*> active_queries;
-        const auto count = std::count_if(actions.begin() + begin, actions.begin() + end, [](const auto& a) { return a.query_delta > 0; });
-        active_queries.reserve(size_t(count)); // Allocate before issuing any begin-query command.
-        auto close = [&]() noexcept {
-            for (auto it = active_queries.rbegin(); it != active_queries.rend(); ++it)
-                try { if ((*it)->cleanup) (*it)->cleanup(cmd, view); } catch (...) {}
-            active_queries.clear();
-        };
-        try { for (size_t i = 0; i < end; ++i) {
-            const auto& action = actions[i];
-            if (i < begin && !action.state) continue;
-            const auto& call = action.split ? action.within : action.replay;
-            if (!call) { close(); return VK_ERROR_FEATURE_NOT_PRESENT; }
-            const auto status = call(cmd, view);
-            if (status != VK_SUCCESS) { close(); return status; }
-            if (action.query_delta > 0) active_queries.push_back(&action);
-            if (action.query_delta < 0) {
-                const auto found = std::find_if(active_queries.begin(), active_queries.end(), [&](const auto* a) {
-                    return a->query_pool == action.query_pool && a->query_index == action.query_index;
-                });
-                if (found != active_queries.end()) active_queries.erase(found);
-            }
-        } } catch (...) { close(); throw; }
-        if (!active_queries.empty()) { close(); return VK_ERROR_FEATURE_NOT_PRESENT; }
-        return VK_SUCCESS;
+        return pipe::replay_segment(actions, begin, end, cmd, view);
     }
     void repair_resolves(VkCommandBuffer cmd, uint32_t view, const MultiviewPassPlan::Chunk& chunk) {
         if (!callbacks.repair_resolve || !callbacks.barrier || chunk.resolves.empty()) return;
@@ -312,16 +365,16 @@ struct MultiviewCommands::Recording {
         ReplayGuard guard;
         PassReplayGuard pass_guard(!pass->plan()->multiview);
         AttachmentReplayScope attachment_scope(volume ? &volume->bindings : nullptr);
-        std::vector<const Action*> outside_queries;
-        auto close_queries = [&]() noexcept {
-            for (auto it = outside_queries.rbegin(); it != outside_queries.rend(); ++it)
-                try { if ((*it)->cleanup) (*it)->cleanup(cmd,0); } catch (...) {}
-            outside_queries.clear();
-        };
         try {
-            outside_queries.reserve(size_t(std::count_if(actions.begin(),actions.end(),[](const auto& a) {
-                return a.split && a.query_delta > 0;
-            })));
+            const auto begins = std::count_if(actions.begin(), actions.end(), [](const auto& action) {
+                return action.split && action.query_delta > 0;
+            });
+            pipe::ReplayQueries outside_queries(cmd, 0, begins);
+            emit_alias_dependencies(cmd,alias_incoming);
+            if (!alias_initializations.empty()) for (const auto& init : alias_initializations.at(subpass)) {
+                callbacks.barrier(cmd,init.source.stages,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,nullptr,0,nullptr,
+                    uint32_t(init.barriers.size()),init.barriers.data());
+            }
             if (!subpass_transitions.empty()) emit_transitions(cmd, subpass_transitions.at(subpass));
             const auto mask = pass->plan()->replay_mask(subpass);
             size_t begin = 0;
@@ -341,12 +394,12 @@ struct MultiviewCommands::Recording {
                 VkRenderPass native_pass{}; VkFramebuffer native_fb{};
                 const std::vector<uint32_t> no_proxies;
                 const auto& proxies = volume ? volume->indices : no_proxies;
-                auto status = pass->native_pass(subpass, view, first, last, native_aspects, native_pass, manual_layouts,proxies);
+                auto status = pass->native_pass(subpass, view, first, last, native_aspects, native_pass, manual_layouts,proxies,linear_attachments);
                 if (status != VK_SUCCESS) { fail(status); break; }
                 status = framebuffer->native_framebuffer(pass, subpass, view, first, last, native_aspects,
-                    volume ? volume->native_attachments : attachments,native_fb,manual_layouts,proxies);
+                    volume ? volume->native_attachments : attachments,native_fb,manual_layouts,proxies,linear_attachments);
                 if (status != VK_SUCCESS) { fail(status); break; }
-                const auto chunk = pass->plan()->chunk(subpass, view, first, last, manual_layouts,proxies);
+                const auto chunk = pass->plan()->chunk(subpass, view, first, last, manual_layouts,proxies,linear_attachments);
                 status = transfer_volumes(cmd,view,chunk,true);
                 if (status != VK_SUCCESS) { fail(status); break; }
                 auto values = chunk.clear_values(uint32_t(clears.size()), clears.data());
@@ -372,20 +425,14 @@ struct MultiviewCommands::Recording {
                 const auto status = actions[end].replay(cmd, 0);
                 if (status != VK_SUCCESS) { fail(status); break; }
                 const auto& action = actions[end];
-                if (action.query_delta > 0) outside_queries.push_back(&action);
-                if (action.query_delta < 0) {
-                    const auto found = std::find_if(outside_queries.begin(),outside_queries.end(),[&](const auto* begin) {
-                        return begin->query_pool == action.query_pool && begin->query_index == action.query_index;
-                    });
-                    if (found != outside_queries.end()) outside_queries.erase(found);
-                }
+                outside_queries.applied(action);
                 begin = end + 1;
             }
             if (!outside_queries.empty() && error == VK_SUCCESS) fail(VK_ERROR_FEATURE_NOT_PRESENT);
-            close_queries();
+            outside_queries.close();
             finish_subpass(cmd);
-        } catch (const std::bad_alloc&) { close_queries(); fail(VK_ERROR_OUT_OF_HOST_MEMORY); }
-        catch (const std::exception&) { close_queries(); fail(VK_ERROR_FEATURE_NOT_PRESENT); }
+        } catch (const std::bad_alloc&) { fail(VK_ERROR_OUT_OF_HOST_MEMORY); }
+        catch (const std::exception&) { fail(VK_ERROR_FEATURE_NOT_PRESENT); }
     }
 };
 MultiviewCommands& MultiviewCommands::get() { static MultiviewCommands registry; return registry; }
@@ -408,7 +455,7 @@ void MultiviewCommands::retire(const std::shared_ptr<Recording>& record) {
     if (record->scope) { record->scope = false; active_.fetch_sub(1, std::memory_order_release); }
     record->alive = false; record->actions.clear(); record->state_actions.clear(); record->arena.release();
     record->pass.reset(); record->framebuffer.reset(); record->attachments.clear();
-    record->final_transitions.clear(); record->subpass_transitions.clear(); record->post_subpass_transitions.clear(); record->manual_layouts.clear();
+    record->final_transitions.clear(); record->subpass_transitions.clear(); record->post_subpass_transitions.clear(); record->manual_layouts.clear(); record->linear_attachments.clear(); record->alias_initializations.clear(); record->alias_incoming.clear(); record->alias_outgoing.clear();
     record->volume = nullptr; record->volumes.clear();
 }
 VkResult MultiviewCommands::begin(VkDevice device, VkCommandBuffer cmd, VkCommandPool pool,
@@ -442,7 +489,7 @@ bool MultiviewCommands::begin_pass(VkCommandBuffer cmd, const VkRenderPassBeginI
     if (!record->scope) { record->scope = true; active_.fetch_add(1, std::memory_order_release); }
     record->pass = std::move(pass); record->subpass = 0; record->area = info->renderArea; record->actions.clear();
     record->clears.clear(); record->group.reset(); record->device_areas.clear();
-    record->final_transitions.clear(); record->subpass_transitions.clear(); record->post_subpass_transitions.clear(); record->manual_layouts.clear();
+    record->final_transitions.clear(); record->subpass_transitions.clear(); record->post_subpass_transitions.clear(); record->manual_layouts.clear(); record->linear_attachments.clear(); record->alias_initializations.clear(); record->alias_incoming.clear(); record->alias_outgoing.clear();
     record->alias_dependencies = false;
     record->volume = nullptr;
     try {
@@ -487,7 +534,7 @@ bool MultiviewCommands::end_pass(VkCommandBuffer cmd) {
     if (!record->scope || record->inherited) return false;
     record->flush(cmd); record->emit_transitions(cmd, record->final_transitions); record->actions.clear(); record->scope = false;
     record->pass.reset(); record->framebuffer.reset(); record->attachments.clear();
-    record->final_transitions.clear(); record->subpass_transitions.clear(); record->post_subpass_transitions.clear(); record->manual_layouts.clear();
+    record->final_transitions.clear(); record->subpass_transitions.clear(); record->post_subpass_transitions.clear(); record->manual_layouts.clear(); record->linear_attachments.clear(); record->alias_initializations.clear(); record->alias_incoming.clear(); record->alias_outgoing.clear();
     record->alias_dependencies = false;
     active_.fetch_sub(1, std::memory_order_release); return true;
 }
@@ -513,7 +560,7 @@ bool MultiviewCommands::capture_impl(VkCommandBuffer cmd, bool state, void* data
 bool MultiviewCommands::unsupported(VkCommandBuffer cmd) {
     return capture(cmd, false, [] { throw std::runtime_error("multiview command requires an additional lowering"); return Replay{}; });
 }
-bool MultiviewCommands::execute(VkCommandBuffer cmd, uint32_t count, const VkCommandBuffer* children) {
+bool MultiviewCommands::execute(VkCommandBuffer cmd, uint32_t count, const VkCommandBuffer* children, const Replay& after_secondary) {
     if (replaying() || !active_.load(std::memory_order_acquire)) return false;
     auto parent = acquire(cmd); if (!parent) return false;
     { std::lock_guard<std::mutex> lock(parent->mutex); if (!parent->scope) return false; }
@@ -543,6 +590,7 @@ bool MultiviewCommands::execute(VkCommandBuffer cmd, uint32_t count, const VkCom
                 expanded.push_back({action.state, wrap(action.replay), action.split, wrap(action.within), action.query_delta,
                     action.query_pool, action.query_index, action.cleanup});
             }
+            if (after_secondary) expanded.push_back({true, after_secondary});
         }
         std::lock_guard<std::mutex> lock(parent->mutex);
         if (parent->inherited) { parent->fail(VK_ERROR_FEATURE_NOT_PRESENT); return true; }

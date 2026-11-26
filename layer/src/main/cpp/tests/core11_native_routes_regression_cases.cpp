@@ -25,14 +25,17 @@ VKAPI_ATTR void VKAPI_CALL properties(VkPhysicalDevice p, VkPhysicalDeviceProper
 }
 VKAPI_ATTR void VKAPI_CALL features(VkPhysicalDevice, VkPhysicalDeviceFeatures2* out) { out->features = {}; }
 VKAPI_ATTR VkResult VKAPI_CALL extensions(VkPhysicalDevice, const char*, uint32_t* count, VkExtensionProperties* out) {
-    const char* names[4]; uint32_t size = 0;
+    const char* names[5]; uint32_t size = 0;
     if (state.requirements) names[size++] = VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME;
     if (state.templates) names[size++] = VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME;
     if (state.push) names[size++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
     // This matrix isolates requirements/template entry-point authorization.
-    // A native maintenance1 route avoids the independent volume-descriptor
-    // translation requirement on the complete native-template profile.
-    if (state.templates) names[size++] = VK_KHR_MAINTENANCE1_EXTENSION_NAME;
+    // Native M1/M2 avoid independent volume/alias descriptor translation on
+    // the complete native-template profile.
+    if (state.templates) {
+        names[size++] = VK_KHR_MAINTENANCE1_EXTENSION_NAME;
+        names[size++] = VK_KHR_MAINTENANCE2_EXTENSION_NAME;
+    }
     if (!out) { *count = size; return VK_SUCCESS; }
     const auto written = std::min(size, *count);
     for (uint32_t i = 0; i < written; ++i) { out[i] = {}; strcpy(out[i].extensionName, names[i]); out[i].specVersion = 1; }

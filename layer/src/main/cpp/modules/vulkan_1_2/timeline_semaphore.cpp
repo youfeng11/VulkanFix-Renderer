@@ -5,7 +5,7 @@
 #include "timeline_scheduler.h"
 #include "layer_manager.h"
 #include "native_instance_state.h"
-#include "promoted_features.h"
+#include "backend/timeline_support.h"
 #include "vk_pnext.h"
 #include <algorithm>
 #include <chrono>
@@ -75,82 +75,15 @@ bool TimelineSemaphoreModule::query_native_support(VkPhysicalDevice physDev) {
         return true;
     }
 
-    auto instance = vkfix::native_instance_for_physical(physDev);
-    if (!instance) instance = get_last_instance();
-    PFN_vkGetPhysicalDeviceProperties real_props = (PFN_vkGetPhysicalDeviceProperties)get_real_proc(
-        instance, VK_NULL_HANDLE, "vkGetPhysicalDeviceProperties");
-    if (!real_props)
-        return false;
-    VkPhysicalDeviceProperties props{};
-    real_props(physDev, &props);
-
-    const auto real_feat2 = native_features2_proc(physDev);
-
-    if (vkfix::limit_native_device_api(physDev, props.apiVersion) >= VK_API_VERSION_1_2 && real_feat2) {
-        VkPhysicalDeviceVulkan12Features v12Feat{};
-        v12Feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-        VkPhysicalDeviceFeatures2 f2{};
-        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-        f2.pNext = &v12Feat;
-        real_feat2(physDev, &f2);
-        if (v12Feat.timelineSemaphore) {
-            return true;
-        }
-    }
-
-    PFN_vkEnumerateDeviceExtensionProperties real_enum =
-        (PFN_vkEnumerateDeviceExtensionProperties)get_real_proc(
-            instance, VK_NULL_HANDLE, "vkEnumerateDeviceExtensionProperties");
-    if (real_enum) {
-        uint32_t count = 0;
-        if (real_enum(physDev, NULL, &count, NULL) == VK_SUCCESS && count > 0) {
-            std::vector<VkExtensionProperties> exts(count);
-            if (real_enum(physDev, NULL, &count, exts.data()) == VK_SUCCESS) {
-                bool hasExt = false;
-                for (const auto &e : exts) {
-                    if (strcmp(e.extensionName, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME) == 0) {
-                        hasExt = true;
-                        break;
-                    }
-                }
-                if (hasExt && real_feat2) {
-                    VkPhysicalDeviceTimelineSemaphoreFeaturesKHR tsFeat{};
-                    tsFeat.sType =
-                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES_KHR;
-                    VkPhysicalDeviceFeatures2 f2{};
-                    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-                    f2.pNext = &tsFeat;
-                    real_feat2(physDev, &f2);
-                    if (tsFeat.timelineSemaphore) {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    return false;
-}
-
-bool TimelineSemaphoreModule::is_phys_device_native(VkPhysicalDevice physDev) {
-    {
-        std::shared_lock<std::shared_mutex> lock(m_ext_mutex);
-        auto it = m_phys_native.find((uint64_t)(uintptr_t)physDev);
-        if (it != m_phys_native.end()) {
-            return it->second;
-        }
-    }
-    bool native = query_native_support(physDev);
-    std::unique_lock<std::shared_mutex> lock(m_ext_mutex);
-    m_phys_native[(uint64_t)(uintptr_t)physDev] = native;
-    if (!native) {
-        LOGI("[VK_KHR_timeline_semaphore] Device %p lacks native timelineSemaphore feature "
-             "support, enabling emulation!",
-             physDev);
-    } else {
-        LOGI("[VK_KHR_timeline_semaphore] Device %p natively supports timelineSemaphore feature",
-             physDev);
-    }
-    return native;
+    const auto owner = vkfix::native_physical_query_context(physDev);
+    VkInstance instance = owner ? owner->instance : vkfix::native_instance_for_physical(physDev);
+    if (!owner && !instance) instance = get_last_instance();
+    return vkfix::backend::query_timeline_support(instance, physDev, owner ? owner->target_api : UINT32_MAX,
+        owner ? std::optional(owner->query2) : std::nullopt,
+        [](void*, VkInstance instance, const char* name) -> void* {
+            if (auto gipa = get_real_instance_proc_addr()) return reinterpret_cast<void*>(gipa(instance, name));
+            return get_real_proc(instance, VK_NULL_HANDLE, name);
+        }, nullptr);
 }
 
 bool TimelineSemaphoreModule::is_device_native(VkDevice device) {
@@ -225,7 +158,7 @@ void TimelineSemaphoreModule::on_pre_create_device(VkPhysicalDevice physicalDevi
         })) {
         const vkfix::NativeDriverProbes probes(instance, physicalDevice, get_real_instance_proc_addr());
         const auto assessment = probes.measure(vkfix::DriverProbe::TimelineQueue);
-        deviceCanBeNative = assessment.verdict != vkfix::DriverProbeVerdict::DefectObserved;
+        deviceCanBeNative = !vkfix::select_driver_repair(assessment,vkfix::AutomaticRepair::ObservedDefect).enabled;
         LOGI("Driver probe timeline queue: %s (%s); native=%u",
              vkfix::driver_probe_verdict_name(assessment.verdict), assessment.detail.c_str(),
              unsigned(deviceCanBeNative));

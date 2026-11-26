@@ -12,6 +12,7 @@
 #include <dlfcn.h>
 #include <mutex>
 #include <map>
+#include <set>
 #include <new>
 #include <vector>
 
@@ -28,6 +29,20 @@ std::map<std::pair<VkDevice, VkImage>, VkImageType> image_types;
 std::atomic<unsigned> bad_image_copy{0};
 std::atomic<unsigned> bad_image_flags{0}, bad_volume_view{0};
 std::atomic<unsigned> bad_image_query{0}, bad_volume_barrier{0};
+std::atomic<unsigned> bad_m2_image_query{0}, bad_m2_image_create{0}, bad_m2_view_usage{0};
+std::atomic<unsigned> bad_m2_inherited_usage{0}, bad_alias_layout{0};
+std::atomic<unsigned> bad_alias_scope{0};
+std::atomic<unsigned> alias_initial_checks{0};
+std::atomic<unsigned> alias_dependency_checks{0};
+std::set<VkCommandBuffer> alias_initialized_commands;
+struct ImageUsage { VkPhysicalDevice physical; VkImageTiling tiling; VkImageUsageFlags usage; };
+std::map<VkDevice,VkPhysicalDevice> device_physicals;
+std::map<std::pair<VkDevice,VkImage>,ImageUsage> image_usages;
+std::map<std::pair<VkDevice,VkImageView>,VkImage> view_images;
+bool require_linear_general() {
+    const auto* value = std::getenv("VULKAN_FIX_TEST_REQUIRE_LINEAR_GENERAL");
+    return value && !std::strcmp(value,"1");
+}
 bool trace_enabled() {
     static const bool enabled = [] { const auto value = std::getenv("VULKAN_FIX_TEST_TRACE_MULTIVIEW"); return value && !std::strcmp(value, "1"); }();
     return enabled;
@@ -59,6 +74,12 @@ void summary() {
         std::fprintf(stderr, "Legacy maintenance1 provider: unsupported image queries/barrier ranges=%u/%u\n",
             bad_image_query.load(),bad_volume_barrier.load());
     }
+    if (hide_maintenance2()) std::fprintf(stderr,"Legacy maintenance2 provider: unsupported image query/create/view usage=%u/%u/%u\n",
+        bad_m2_image_query.load(),bad_m2_image_create.load(),bad_m2_view_usage.load());
+    if (hide_maintenance2()) std::fprintf(stderr,"Legacy maintenance2 provider: invalid inherited view usage/alias layouts=%u/%u\n",
+        bad_m2_inherited_usage.load(),bad_alias_layout.load());
+    if (hide_maintenance2()) std::fprintf(stderr,"Legacy maintenance2 provider: alias initialization source-scope errors=%u\n",bad_alias_scope.load());
+    if (hide_maintenance2()) std::fprintf(stderr,"Legacy maintenance2 provider: alias exit dependency checks=%u\n",alias_dependency_checks.load());
 }
 void init() {
     std::call_once(initialized, [] {
@@ -71,18 +92,40 @@ void init() {
     });
 }
 template<class T> T instance_proc(const char* name) { return (T)gipa(last_instance, name); }
+bool legacy_usage_supported(VkPhysicalDevice physical, VkFormat format, VkImageTiling tiling, VkImageUsageFlags usage) {
+    if (!hide_maintenance2()) return true;
+    VkFormatProperties properties{};
+    instance_proc<PFN_vkGetPhysicalDeviceFormatProperties>("vkGetPhysicalDeviceFormatProperties")(physical,format,&properties);
+    const auto features = tiling == VK_IMAGE_TILING_LINEAR ? properties.linearTilingFeatures : properties.optimalTilingFeatures;
+    if ((usage & VK_IMAGE_USAGE_SAMPLED_BIT) && !(features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) return false;
+    if ((usage & VK_IMAGE_USAGE_STORAGE_BIT) && !(features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) return false;
+    if ((usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && !(features & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) return false;
+    if ((usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) && !(features & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) return false;
+    if ((usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) && !(features & (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))) return false;
+    return true;
+}
 VKAPI_ATTR VkResult VKAPI_CALL image_properties(VkPhysicalDevice physical, VkFormat format, VkImageType type,
     VkImageTiling tiling, VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties* out) {
+    if (hide_maintenance2() && (flags & (VK_IMAGE_CREATE_EXTENDED_USAGE_BIT | VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT))) {
+        ++bad_m2_image_query; if (out) *out = {}; return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
     if (hide_maintenance1() && (flags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT)) {
         ++bad_image_query; if (out) *out = {}; return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
-    return instance_proc<PFN_vkGetPhysicalDeviceImageFormatProperties>("vkGetPhysicalDeviceImageFormatProperties")(physical,format,type,tiling,usage,flags,out);
+    if (!legacy_usage_supported(physical,format,tiling,usage)) { if (out) *out = {}; return VK_ERROR_FORMAT_NOT_SUPPORTED; }
+    const auto result = instance_proc<PFN_vkGetPhysicalDeviceImageFormatProperties>("vkGetPhysicalDeviceImageFormatProperties")(physical,format,type,tiling,usage,flags,out);
+    if (trace_enabled()) std::fprintf(stderr,"MV trace image query format=%u tiling=%u usage=%x flags=%x result=%d\n",format,tiling,usage,flags,result);
+    return result;
 }
 VKAPI_ATTR VkResult VKAPI_CALL image_properties2(VkPhysicalDevice physical, const VkPhysicalDeviceImageFormatInfo2* info,
     VkImageFormatProperties2* out) {
+    if (hide_maintenance2() && (info->flags & (VK_IMAGE_CREATE_EXTENDED_USAGE_BIT | VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT))) {
+        ++bad_m2_image_query; out->imageFormatProperties = {}; return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
     if (hide_maintenance1() && (info->flags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT)) {
         ++bad_image_query; out->imageFormatProperties = {}; return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
+    if (!legacy_usage_supported(physical,info->format,info->tiling,info->usage)) { out->imageFormatProperties = {}; return VK_ERROR_FORMAT_NOT_SUPPORTED; }
     return instance_proc<PFN_vkGetPhysicalDeviceImageFormatProperties2>("vkGetPhysicalDeviceImageFormatProperties2")(physical,info,out);
 }
 VKAPI_ATTR void VKAPI_CALL format_properties(VkPhysicalDevice physical, VkFormat format, VkFormatProperties* out) {
@@ -189,7 +232,9 @@ VKAPI_ATTR VkResult VKAPI_CALL create_device(VkPhysicalDevice physical, const Vk
         }
     }
     if (forbidden) { ++bad_device; *out = VK_NULL_HANDLE; return VK_ERROR_FEATURE_NOT_PRESENT; }
-    return instance_proc<PFN_vkCreateDevice>("vkCreateDevice")(physical, info, allocator, out);
+    const auto result = instance_proc<PFN_vkCreateDevice>("vkCreateDevice")(physical, info, allocator, out);
+    if (result == VK_SUCCESS) { std::lock_guard<std::mutex> lock(image_mutex); device_physicals[*out] = physical; }
+    return result;
 }
 VKAPI_ATTR VkResult VKAPI_CALL create_pass(VkDevice device, const VkRenderPassCreateInfo* info,
     const VkAllocationCallbacks* allocator, VkRenderPass* out) {
@@ -231,6 +276,17 @@ VKAPI_ATTR VkResult VKAPI_CALL create_framebuffer(VkDevice device, const VkFrame
 }
 VKAPI_ATTR VkResult VKAPI_CALL create_view(VkDevice device, const VkImageViewCreateInfo* info,
     const VkAllocationCallbacks* allocator, VkImageView* out) {
+    if (hide_maintenance2()) for (auto node = static_cast<const VkBaseInStructure*>(info->pNext); node; node = node->pNext)
+        if (node->sType == VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO) {
+            ++bad_m2_view_usage; *out = VK_NULL_HANDLE; return VK_ERROR_EXTENSION_NOT_PRESENT;
+        }
+    if (hide_maintenance2()) {
+        std::lock_guard<std::mutex> lock(image_mutex);
+        const auto image = image_usages.find({device,info->image});
+        if (image != image_usages.end() && !legacy_usage_supported(image->second.physical,info->format,image->second.tiling,image->second.usage)) {
+            ++bad_m2_inherited_usage; *out = VK_NULL_HANDLE; return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+    }
     if (hide_maintenance1() && (info->viewType == VK_IMAGE_VIEW_TYPE_2D || info->viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY)) {
         std::lock_guard<std::mutex> lock(image_mutex);
         const auto image = image_types.find({device, info->image});
@@ -239,8 +295,32 @@ VKAPI_ATTR VkResult VKAPI_CALL create_view(VkDevice device, const VkImageViewCre
         }
     }
     const auto result = ((PFN_vkCreateImageView)gdpa(device, "vkCreateImageView"))(device, info, allocator, out);
+    if (hide_maintenance2() && result == VK_SUCCESS) { std::lock_guard<std::mutex> lock(image_mutex); view_images[{device,*out}] = info->image; }
     if (trace_enabled() && result == VK_SUCCESS) std::fprintf(stderr, "MV trace view=%p image=%p base/layers=%u/%u\n", (void*)*out, (void*)info->image, info->subresourceRange.baseArrayLayer, info->subresourceRange.layerCount);
     return result;
+}
+VKAPI_ATTR void VKAPI_CALL destroy_view(VkDevice device, VkImageView view, const VkAllocationCallbacks* allocator) {
+    { std::lock_guard<std::mutex> lock(image_mutex); view_images.erase({device,view}); }
+    ((PFN_vkDestroyImageView)gdpa(device,"vkDestroyImageView"))(device,view,allocator);
+}
+VKAPI_ATTR void VKAPI_CALL update_descriptors(VkDevice device, uint32_t count, const VkWriteDescriptorSet* writes,
+    uint32_t copy_count, const VkCopyDescriptorSet* copies) {
+    if (require_linear_general()) {
+        std::lock_guard<std::mutex> lock(image_mutex);
+        for (uint32_t w = 0; w < count; ++w) {
+            const auto& write = writes[w];
+            if (write.descriptorType != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && write.descriptorType != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+                write.descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && write.descriptorType != VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) continue;
+            for (uint32_t i = 0; i < write.descriptorCount; ++i) {
+                const auto& descriptor = write.pImageInfo[i]; const auto view = view_images.find({device,descriptor.imageView});
+                if (view == view_images.end()) continue;
+                const auto image = image_usages.find({device,view->second});
+                if (image != image_usages.end() && image->second.tiling == VK_IMAGE_TILING_LINEAR && descriptor.imageLayout != VK_IMAGE_LAYOUT_GENERAL)
+                    ++bad_alias_layout;
+            }
+        }
+    }
+    ((PFN_vkUpdateDescriptorSets)gdpa(device,"vkUpdateDescriptorSets"))(device,count,writes,copy_count,copies);
 }
 VKAPI_ATTR void VKAPI_CALL begin_pass(VkCommandBuffer cmd, const VkRenderPassBeginInfo* info, VkSubpassContents contents) {
     if (trace_enabled()) std::fprintf(stderr, "MV trace begin pass=%p framebuffer=%p\n", (void*)info->renderPass, (void*)info->framebuffer);
@@ -277,16 +357,29 @@ VKAPI_ATTR void VKAPI_CALL bind_pipeline(VkCommandBuffer cmd, VkPipelineBindPoin
 }
 VKAPI_ATTR VkResult VKAPI_CALL create_image(VkDevice device, const VkImageCreateInfo* info,
     const VkAllocationCallbacks* allocator, VkImage* out) {
+    if (hide_maintenance2() && (info->flags & (VK_IMAGE_CREATE_EXTENDED_USAGE_BIT | VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT))) {
+        ++bad_m2_image_create; *out = VK_NULL_HANDLE; return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     if (hide_maintenance1() && (info->flags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT)) {
         ++bad_image_flags; *out = VK_NULL_HANDLE; return VK_ERROR_FEATURE_NOT_PRESENT;
     }
+    if (hide_maintenance2()) {
+        std::lock_guard<std::mutex> lock(image_mutex);
+        if (!legacy_usage_supported(device_physicals.at(device),info->format,info->tiling,info->usage)) {
+            ++bad_m2_image_create; *out = VK_NULL_HANDLE; return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+    }
     const auto result = ((PFN_vkCreateImage)gdpa(device, "vkCreateImage"))(device, info, allocator, out);
+    if (hide_maintenance2() && result == VK_SUCCESS) {
+        std::lock_guard<std::mutex> lock(image_mutex);
+        image_usages[{device,*out}] = {device_physicals.at(device),info->tiling,info->usage};
+    }
     if (hide_maintenance1() && result == VK_SUCCESS) { std::lock_guard<std::mutex> lock(image_mutex); image_types[{device,*out}] = info->imageType; }
     if (trace_enabled() && result == VK_SUCCESS) std::fprintf(stderr, "MV trace image=%p extent=%ux%u layers=%u format=%u samples=%u usage=%x\n", (void*)*out, info->extent.width, info->extent.height, info->arrayLayers, info->format, info->samples, info->usage);
     return result;
 }
 VKAPI_ATTR void VKAPI_CALL destroy_image(VkDevice device, VkImage image, const VkAllocationCallbacks* allocator) {
-    { std::lock_guard<std::mutex> lock(image_mutex); image_types.erase({device,image}); }
+    { std::lock_guard<std::mutex> lock(image_mutex); image_types.erase({device,image}); image_usages.erase({device,image}); }
     ((PFN_vkDestroyImage)gdpa(device,"vkDestroyImage"))(device,image,allocator);
 }
 VKAPI_ATTR void VKAPI_CALL copy_image(VkCommandBuffer cmd, VkImage src, VkImageLayout src_layout,
@@ -311,6 +404,35 @@ VKAPI_ATTR void VKAPI_CALL barrier(VkCommandBuffer cmd, VkPipelineStageFlags src
             if (image.first.second == images[i].image && image.second == VK_IMAGE_TYPE_3D &&
                 (images[i].subresourceRange.baseArrayLayer || (images[i].subresourceRange.layerCount != 1 &&
                  images[i].subresourceRange.layerCount != VK_REMAINING_ARRAY_LAYERS))) { ++bad_volume_barrier; return; }
+    }
+    if (require_linear_general()) {
+        std::lock_guard<std::mutex> lock(image_mutex);
+        for (uint32_t i = 0; i < ic; ++i) for (const auto& image : image_usages) if (image.first.second == images[i].image &&
+            image.second.tiling == VK_IMAGE_TILING_LINEAR && (images[i].newLayout != VK_IMAGE_LAYOUT_GENERAL ||
+            (images[i].oldLayout != VK_IMAGE_LAYOUT_UNDEFINED && images[i].oldLayout != VK_IMAGE_LAYOUT_PREINITIALIZED &&
+             images[i].oldLayout != VK_IMAGE_LAYOUT_GENERAL))) ++bad_alias_layout;
+    }
+    if (const auto expected = std::getenv("VULKAN_FIX_TEST_EXPECT_ALIAS_INIT_SRC")) {
+        const auto stages = static_cast<VkPipelineStageFlags>(std::strtoul(expected,nullptr,0));
+        std::lock_guard<std::mutex> lock(image_mutex);
+        for (uint32_t i = 0; i < ic; ++i) for (const auto& image : image_usages)
+            if (image.first.second == images[i].image && image.second.tiling == VK_IMAGE_TILING_LINEAR &&
+                images[i].subresourceRange.baseMipLevel == 1 && images[i].subresourceRange.levelCount == 1 &&
+                images[i].oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                ++alias_initial_checks;
+                alias_initialized_commands.insert(cmd);
+                if (src != stages) ++bad_alias_scope;
+            }
+    }
+    const auto exit_dependency = std::getenv("VULKAN_FIX_TEST_EXPECT_ALIAS_EXIT_DEP");
+    const bool implicit_exit = exit_dependency && !std::strcmp(exit_dependency,"default");
+    if (exit_dependency && src == (implicit_exit ? VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT) &&
+        dst == (implicit_exit ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)) {
+        std::lock_guard<std::mutex> lock(image_mutex);
+        if (alias_initialized_commands.count(cmd)) for (uint32_t i = 0; i < mc; ++i)
+            if ((m[i].srcAccessMask & VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT) &&
+                (implicit_exit ? !m[i].dstAccessMask : bool(m[i].dstAccessMask & VK_ACCESS_SHADER_READ_BIT)))
+                ++alias_dependency_checks;
     }
     if (trace_enabled()) for (uint32_t i = 0; i < ic; ++i) {
         const auto& v=images[i];
@@ -391,7 +513,13 @@ PFN_vkVoidFunction intercept(const char* name) {
         PROC(vkCmdResolveImage, resolve_image);
     }
     PROC(vkCreateRenderPass2KHR, create_pass2<true>); PROC(vkCreateShaderModule, create_shader);
-    if (hide_maintenance2()) { PROC(vkCreateGraphicsPipelines, create_pipelines); }
+    if (hide_maintenance2()) {
+        PROC(vkCreateGraphicsPipelines, create_pipelines); PROC(vkCreateImage,create_image); PROC(vkCreateImageView,create_view);
+        PROC(vkDestroyImage,destroy_image); PROC(vkDestroyImageView,destroy_view); PROC(vkUpdateDescriptorSets,update_descriptors);
+        PROC(vkCmdPipelineBarrier,barrier);
+        PROC(vkGetPhysicalDeviceImageFormatProperties,image_properties);
+        PROC(vkGetPhysicalDeviceImageFormatProperties2,image_properties2); PROC(vkGetPhysicalDeviceImageFormatProperties2KHR,image_properties2);
+    }
     if (hide_maintenance1()) {
         PROC(vkCreateImage, create_image); PROC(vkDestroyImage, destroy_image);
         PROC(vkCreateImageView, create_view); PROC(vkCmdCopyImage, copy_image);
@@ -401,6 +529,9 @@ PFN_vkVoidFunction intercept(const char* name) {
     return nullptr;
 }
 }
+EXPORT unsigned vkfix_alias_scope_failures() { return bad_alias_scope.load(); }
+EXPORT unsigned vkfix_alias_scope_checks() { return alias_initial_checks.load(); }
+EXPORT unsigned vkfix_alias_dependency_checks() { return alias_dependency_checks.load(); }
 EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, const char* name) {
     init();
     if (!std::strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)vkGetDeviceProcAddr;

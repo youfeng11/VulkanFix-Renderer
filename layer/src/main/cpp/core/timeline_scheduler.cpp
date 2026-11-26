@@ -1,5 +1,4 @@
 #include "timeline_scheduler.h"
-#include "driver_loader.h"
 #include "input_pnext_copy.h"
 #include "native_queue_route.h"
 #include "vk_pnext.h"
@@ -18,39 +17,11 @@ namespace {
 template <class T> std::vector<T> array(const T *p, size_t n) {
     return p && n ? std::vector<T>(p, p + n) : std::vector<T>{};
 }
-template <class T> T proc(VkDevice d, const char *name) {
-    return reinterpret_cast<T>(get_real_proc(get_last_instance(), d, name));
-}
-struct Native {
-    VkDevice device;
-    // A late submission failure is exposed as logical device loss. Previously
-    // submitted native work may still be running: leave its private objects to
-    // vkDestroyDevice rather than destroying them while referenced by the GPU.
+struct Native : backend::TimelineDispatch {
+    // A late submission failure exposes logical device loss. Native work may
+    // still run, so its resources are left to vkDestroyDevice on that path.
     bool release_resources = true;
-    PFN_vkQueueSubmit submit;
-    PFN_vkQueueBindSparse sparse;
-    PFN_vkCreateSemaphore create_sem;
-    PFN_vkDestroySemaphore destroy_sem;
-    PFN_vkCreateFence create_fence;
-    PFN_vkDestroyFence destroy_fence;
-    PFN_vkGetFenceStatus fence_status;
-    PFN_vkGetSemaphoreCounterValue counter;
-    PFN_vkQueueWaitIdle queue_idle;
-    PFN_vkDeviceWaitIdle device_idle;
-    explicit Native(VkDevice d)
-        : device(d), submit(proc<PFN_vkQueueSubmit>(d, "vkQueueSubmit")),
-          sparse(proc<PFN_vkQueueBindSparse>(d, "vkQueueBindSparse")),
-          create_sem(proc<PFN_vkCreateSemaphore>(d, "vkCreateSemaphore")),
-          destroy_sem(proc<PFN_vkDestroySemaphore>(d, "vkDestroySemaphore")),
-          create_fence(proc<PFN_vkCreateFence>(d, "vkCreateFence")),
-          destroy_fence(proc<PFN_vkDestroyFence>(d, "vkDestroyFence")),
-          fence_status(proc<PFN_vkGetFenceStatus>(d, "vkGetFenceStatus")),
-          counter(proc<PFN_vkGetSemaphoreCounterValue>(d, "vkGetSemaphoreCounterValue")),
-          queue_idle(proc<PFN_vkQueueWaitIdle>(d, "vkQueueWaitIdle")),
-          device_idle(proc<PFN_vkDeviceWaitIdle>(d, "vkDeviceWaitIdle")) {
-        if (!counter)
-            counter = proc<PFN_vkGetSemaphoreCounterValue>(d, "vkGetSemaphoreCounterValueKHR");
-    }
+    explicit Native(const backend::TimelineDispatch& dispatch) : TimelineDispatch(dispatch) {}
 };
 struct Binary {
     Native *native;
@@ -239,7 +210,7 @@ struct Device {
     VkResult failure = VK_SUCCESS;
     bool stopping = false;
     uint32_t physical_count = 1;
-    explicit Device(VkDevice d) : native(d) {}
+    explicit Device(const backend::TimelineDispatch& dispatch) : native(dispatch) {}
     void fail() {
         failure = VK_ERROR_DEVICE_LOST;
         native.release_resources = false;
@@ -536,17 +507,18 @@ TimelineScheduler::~TimelineScheduler() {
     while (!state->devices.empty())
         stop((VkDevice)(uintptr_t)state->devices.begin()->first);
 }
-VkResult TimelineScheduler::start(VkDevice device, const VkDeviceCreateInfo &info) {
+VkResult TimelineScheduler::start(VkDevice device, const VkDeviceCreateInfo &info, const backend::TimelineDispatch& dispatch) {
+    if (!device || dispatch.device != device) return VK_ERROR_INITIALIZATION_FAILED;
     try {
-        auto d = std::make_shared<Device>(device);
+        auto d = std::make_shared<Device>(dispatch);
         if (auto group = vku::find_pnext<VkDeviceGroupDeviceCreateInfo>(
                 info.pNext, VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO))
             d->physical_count = std::max(1u, group->physicalDeviceCount);
         if (!d->native.submit || !d->native.create_sem || !d->native.destroy_sem ||
             !d->native.create_fence || !d->native.destroy_fence || !d->native.fence_status)
             return VK_ERROR_INITIALIZATION_FAILED;
-        auto get = proc<PFN_vkGetDeviceQueue>(device, "vkGetDeviceQueue");
-        auto get2 = proc<PFN_vkGetDeviceQueue2>(device, "vkGetDeviceQueue2");
+        auto get = dispatch.get_queue;
+        auto get2 = dispatch.get_queue2;
         std::set<VkQueue> seen;
         for (uint32_t i = 0; i < info.queueCreateInfoCount; ++i)
             for (uint32_t n = 0; n < info.pQueueCreateInfos[i].queueCount; ++n) {

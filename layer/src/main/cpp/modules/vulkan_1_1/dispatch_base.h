@@ -1,8 +1,10 @@
 #pragma once
 
 #include "layer_module.h"
-#include "device_object_key.h"
+#include "state/compute_stage_snapshot.h"
 #include <array>
+#include <map>
+namespace vkfix::backend { struct DeviceDispatchTable; }
 #include <memory>
 #include <mutex>
 #include <string>
@@ -34,6 +36,7 @@ public:
     void on_reset_command_buffer(VkCommandBuffer commandBuffer,
                                  VkCommandBufferResetFlags) override;
     void on_free_command_buffers(VkDevice, uint32_t, const VkCommandBuffer*) override;
+    void forget_bound_pipeline(VkCommandBuffer);
     VkResult command_recording_error(VkCommandBuffer) override;
     void on_cmd_bind_pipeline(VkCommandBuffer commandBuffer,
                               VkPipelineBindPoint bindPoint, VkPipeline pipeline) override;
@@ -43,22 +46,14 @@ public:
                               uint32_t groupCountZ) override;
 
 private:
-    using Key = vkfix::DeviceObjectKey;
-    using KeyHash = vkfix::DeviceObjectKeyHash;
-    struct VariantKey {
-        Key pipeline;
-        std::array<uint32_t, 3> base;
-        bool operator==(const VariantKey& other) const { return pipeline == other.pipeline && base == other.base; }
-    };
-    struct VariantHash {
-        size_t operator()(const VariantKey& value) const {
-            size_t hash = KeyHash{}(value.pipeline);
-            for (auto component : value.base) hash ^= std::hash<uint32_t>{}(component) + 0x9e3779b9u + (hash << 6) + (hash >> 2);
-            return hash;
-        }
+    struct Recording {
+        VkDevice device{};
+        VkPipeline pipeline{};
+        VkResult error = VK_SUCCESS;
     };
     struct RetainedLayout {
         VkDevice device{};
+        std::shared_ptr<const vkfix::backend::DeviceDispatchTable> native;
         VkPipelineLayout handle{};
         VkResult result = VK_ERROR_INITIALIZATION_FAILED;
         ~RetainedLayout();
@@ -66,21 +61,28 @@ private:
     struct ComputeInfo {
         std::shared_ptr<RetainedLayout> layout;
         VkPipelineCreateFlags flags = 0;
-        VkPipelineShaderStageCreateFlags stage_flags = 0;
+        std::optional<VkPipelineCreateFlags2> flags2;
+        std::optional<VkPipelineRobustnessCreateInfo> robustness;
+        explicit ComputeInfo(const VkPipelineShaderStageCreateInfo& source) : stage(source) {}
+        vkfix::state::ComputeStageSnapshot stage;
         std::shared_ptr<const std::vector<uint32_t>> code;
-        std::string entry = "main";
-        std::vector<VkSpecializationMapEntry> entries;
-        std::vector<uint8_t> data;
+    };
+    struct PipelineRecord {
+        explicit PipelineRecord(const VkPipelineShaderStageCreateInfo& stage) : info(stage) {}
+        ComputeInfo info;
+        std::map<std::array<uint32_t,3>,VkPipeline> variants;
+        ~PipelineRecord();
+    };
+    struct DeviceObjects {
+        bool emulate = false;
+        std::unordered_map<VkPipeline,std::shared_ptr<PipelineRecord>> pipelines;
+        std::unordered_map<VkPipelineLayout,std::shared_ptr<RetainedLayout>> layouts;
     };
     bool is_emulating(VkDevice device) const;
     VkPipeline variant_for(VkDevice device, VkPipeline pipeline,
                            const uint32_t base[3], bool* no_offset, VkResult& result);
 
     mutable std::mutex m_mutex;
-    std::unordered_map<VkDevice, bool> m_emulate;
-    std::unordered_map<Key, ComputeInfo, KeyHash> m_infos;
-    std::unordered_map<Key, std::shared_ptr<RetainedLayout>, KeyHash> m_layouts;
-    std::unordered_map<VariantKey, VkPipeline, VariantHash> m_variants;
-    std::unordered_map<VkCommandBuffer, Key> m_cmd_pipeline;
-    std::unordered_map<VkCommandBuffer, VkResult> m_errors;
+    std::unordered_map<VkDevice,DeviceObjects> m_devices;
+    std::unordered_map<VkCommandBuffer, Recording> m_recordings;
 };

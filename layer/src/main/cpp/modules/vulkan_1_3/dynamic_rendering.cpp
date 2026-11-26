@@ -14,11 +14,6 @@
 #include <algorithm>
 
 REGISTER_LAYER_MODULE(DynamicRenderingModule);
-static bool attachment_replay_required(VkDevice device) {
-    return LayerManager::get().uses_render_pass_replay(device) &&
-        !(LayerManager::get().get_device_spirv_extensions(device) & vkfix::NativeMaintenance1);
-}
-
 static VkResult create_dynamic_pass(VkDevice device, const VkRenderPassCreateInfo& info,
                                    uint32_t viewMask, VkRenderPass& pass) {
     const auto routes = LayerManager::get().get_device_spirv_extensions(device);
@@ -437,7 +432,7 @@ bool DynamicRenderingModule::needs_pipeline_interception(
     uint32_t createInfoCount,
     const VkGraphicsPipelineCreateInfo* pCreateInfos
 ) {
-    if (is_device_native(device) && !attachment_replay_required(device)) return false;
+    if (is_device_native(device) && !LayerManager::get().image_command_policy(device).volume_sync()) return false;
     if (!pCreateInfos || createInfoCount == 0) return false;
 
     for (uint32_t i = 0; i < createInfoCount; ++i) {
@@ -453,7 +448,7 @@ bool DynamicRenderingModule::needs_pipeline_interception(
 VkResult DynamicRenderingModule::prepare_software_multiview_pipeline(VkDevice device,
     const VkGraphicsPipelineCreateInfo& info, VkRenderPass& pass) {
     pass = VK_NULL_HANDLE;
-    if (info.renderPass || (is_device_native(device) && !attachment_replay_required(device))) return VK_SUCCESS;
+    if (info.renderPass || (is_device_native(device) && !LayerManager::get().image_command_policy(device).volume_sync())) return VK_SUCCESS;
     const auto* rendering = vku::find_pnext<VkPipelineRenderingCreateInfo>(info.pNext,
         VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO);
     // A dynamic ordinary pass always has one subpass. Its native compatible
@@ -614,7 +609,7 @@ void DynamicRenderingModule::on_modify_pipeline_create_info(
     VkPipelineVertexInputStateCreateInfo& viState,
     std::vector<void*>& allocationsToFree
 ) {
-    if (is_device_native(device) && !attachment_replay_required(device)) return;
+    if (is_device_native(device) && !LayerManager::get().image_command_policy(device).volume_sync()) return;
     if (createInfo.renderPass != VK_NULL_HANDLE) return;
 
     const auto* renderingCreateInfo = vku::find_pnext<VkPipelineRenderingCreateInfoKHR>(
@@ -712,7 +707,7 @@ void DynamicRenderingModule::on_pre_begin_command_buffer(
     if (!pBeginInfo || !pBeginInfo->pInheritanceInfo) return;
 
     VkDevice device = get_device_for_cmd(commandBuffer);
-    if (is_device_native(device) && !attachment_replay_required(device)) return;
+    if (is_device_native(device) && !LayerManager::get().image_command_policy(device).volume_sync()) return;
 
     const VkCommandBufferInheritanceInfo* inInherit = pBeginInfo->pInheritanceInfo;
     if (inInherit->renderPass == VK_NULL_HANDLE) {
@@ -1175,8 +1170,10 @@ bool DynamicRenderingModule::on_cmd_begin_rendering(
     const VkRenderingInfo* pRenderingInfo
 ) {
     VkDevice device = get_device_for_cmd(commandBuffer);
-    if ((is_device_native(device) && !attachment_replay_required(device)) || !pRenderingInfo) return false;
-    const bool softwareMultiview = LayerManager::get().uses_render_pass_replay(device);
+    if (!pRenderingInfo) return false;
+    const auto policy = LayerManager::get().image_command_policy(device);
+    if (is_device_native(device) && !policy.volume_sync()) return false;
+    const bool softwareMultiview = policy.replay_attachments;
     try {
 
     uint32_t effectiveColorCount = 0;
@@ -1743,7 +1740,7 @@ bool DynamicRenderingModule::on_cmd_begin_rendering(
 
 bool DynamicRenderingModule::on_cmd_end_rendering(VkCommandBuffer commandBuffer) {
     VkDevice device = get_device_for_cmd(commandBuffer);
-    if (is_device_native(device) && !attachment_replay_required(device)) return false;
+    if (is_device_native(device) && !LayerManager::get().image_command_policy(device).volume_sync()) return false;
 
     const auto& dt = LayerManager::get().get_dispatch_table(device);
     if (vkfix::MultiviewCommands::get().end_pass(commandBuffer)) {

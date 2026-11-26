@@ -1,7 +1,7 @@
 #ifndef DYNAMIC_RENDERING_H
 #define DYNAMIC_RENDERING_H
 
-#include "layer_module.h"
+#include "core/layer_module.h"
 #include "core/mali_tiler_budget.h"
 #include "core/device_object_key.h"
 #include <unordered_map>
@@ -12,6 +12,7 @@
 #include <shared_mutex>
 #include <atomic>
 
+namespace vkfix::runtime { class PipelinePreparation; }
 class DynamicRenderingModule : public IVulkanLayerModule {
 public:
     DynamicRenderingModule();
@@ -145,6 +146,7 @@ public:
 private:
     friend struct DynamicRenderingTestAccess;
     friend class LayerManager;
+    friend class vkfix::runtime::PipelinePreparation;
     VkResult prepare_software_multiview_pipeline(VkDevice, const VkGraphicsPipelineCreateInfo&, VkRenderPass&);
     bool is_phys_device_native(VkPhysicalDevice physDev);
     VkDevice get_device_for_cmd(VkCommandBuffer cmd);

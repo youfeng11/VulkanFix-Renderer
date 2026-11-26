@@ -2,132 +2,43 @@
 // Resolve every call through the selected provider; never cache a device's pointer globally.
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL vkBindBufferMemory(VkDevice device, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize memoryOffset) {
-    auto fn = (PFN_vkBindBufferMemory)get_real_proc(get_last_instance(), device, "vkBindBufferMemory");
-    return fn ? fn(device, buffer, memory, memoryOffset) : VK_ERROR_INITIALIZATION_FAILED;
+    return LayerManager::get().dispatch_bind_buffer_memory(device, buffer, memory, memoryOffset);
 }
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL vkBindImageMemory(VkDevice device, VkImage image, VkDeviceMemory memory, VkDeviceSize memoryOffset) {
-    auto fn = (PFN_vkBindImageMemory)get_real_proc(get_last_instance(), device, "vkBindImageMemory");
-    return fn ? fn(device, image, memory, memoryOffset) : VK_ERROR_INITIALIZATION_FAILED;
+    return LayerManager::get().dispatch_bind_image_memory(device, image, memory, memoryOffset);
 }
 
 VK_LAYER_EXPORT void VKAPI_CALL vkCmdSetBlendConstants(VkCommandBuffer commandBuffer, const float blendConstants[4]) {
-    auto device = LayerManager::get().get_device_for_cmd(commandBuffer);
-    auto fn = (PFN_vkCmdSetBlendConstants)get_real_proc(get_last_instance(), device, "vkCmdSetBlendConstants");
-    if (vkfix::MultiviewCommands::get().capture(commandBuffer, true, [=] {
-        std::array<float, 4> owned; std::memcpy(owned.data(), blendConstants, sizeof(owned));
-        return [=](VkCommandBuffer target, uint32_t) {
-            if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
-            TBDRBarrierOptimizer::get().on_cmd_action(target);
-            fn(target, owned.data()); return VK_SUCCESS;
-        };
-    })) return;
-    TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
-    if (fn) fn(commandBuffer, blendConstants);
+    LayerManager::get().dispatch_state_blend_constants(commandBuffer, blendConstants);
 }
 
 VK_LAYER_EXPORT void VKAPI_CALL vkCmdSetDepthBias(VkCommandBuffer commandBuffer, float depthBiasConstantFactor, float depthBiasClamp, float depthBiasSlopeFactor) {
-    auto device = LayerManager::get().get_device_for_cmd(commandBuffer);
-    auto fn = (PFN_vkCmdSetDepthBias)get_real_proc(get_last_instance(), device, "vkCmdSetDepthBias");
-    if (vkfix::MultiviewCommands::get().capture(commandBuffer, true, [=] {
-        return [=](VkCommandBuffer target, uint32_t) {
-            if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
-            TBDRBarrierOptimizer::get().on_cmd_action(target);
-            fn(target, depthBiasConstantFactor, depthBiasClamp, depthBiasSlopeFactor); return VK_SUCCESS;
-        };
-    })) return;
-    TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
-    if (fn) fn(commandBuffer, depthBiasConstantFactor, depthBiasClamp, depthBiasSlopeFactor);
+    LayerManager::get().dispatch_state_depth_bias(commandBuffer, depthBiasConstantFactor, depthBiasClamp, depthBiasSlopeFactor);
 }
 
 VK_LAYER_EXPORT void VKAPI_CALL vkCmdSetDepthBounds(VkCommandBuffer commandBuffer, float minDepthBounds, float maxDepthBounds) {
-    auto device = LayerManager::get().get_device_for_cmd(commandBuffer);
-    auto fn = (PFN_vkCmdSetDepthBounds)get_real_proc(get_last_instance(), device, "vkCmdSetDepthBounds");
-    if (vkfix::MultiviewCommands::get().capture(commandBuffer, true, [=] {
-        return [=](VkCommandBuffer target, uint32_t) {
-            if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
-            TBDRBarrierOptimizer::get().on_cmd_action(target);
-            fn(target, minDepthBounds, maxDepthBounds); return VK_SUCCESS;
-        };
-    })) return;
-    TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
-    if (fn) fn(commandBuffer, minDepthBounds, maxDepthBounds);
+    LayerManager::get().dispatch_state_depth_bounds(commandBuffer, minDepthBounds, maxDepthBounds);
 }
 
 VK_LAYER_EXPORT void VKAPI_CALL vkCmdSetLineWidth(VkCommandBuffer commandBuffer, float lineWidth) {
-    auto device = LayerManager::get().get_device_for_cmd(commandBuffer);
-    auto fn = (PFN_vkCmdSetLineWidth)get_real_proc(get_last_instance(), device, "vkCmdSetLineWidth");
-    if (vkfix::MultiviewCommands::get().capture(commandBuffer, true, [=] {
-        return [=](VkCommandBuffer target, uint32_t) {
-            if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
-            TBDRBarrierOptimizer::get().on_cmd_action(target);
-            fn(target, lineWidth); return VK_SUCCESS;
-        };
-    })) return;
-    TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
-    if (fn) fn(commandBuffer, lineWidth);
+    LayerManager::get().dispatch_state_line_width(commandBuffer, lineWidth);
 }
 
 VK_LAYER_EXPORT void VKAPI_CALL vkCmdSetScissor(VkCommandBuffer commandBuffer, uint32_t firstScissor, uint32_t scissorCount, const VkRect2D* pScissors) {
-    auto device = LayerManager::get().get_device_for_cmd(commandBuffer);
-    auto fn = (PFN_vkCmdSetScissor)get_real_proc(get_last_instance(), device, "vkCmdSetScissor");
-    if (vkfix::MultiviewCommands::get().capture(commandBuffer, true, [=] {
-        std::vector<VkRect2D> owned; if (scissorCount) owned.assign(pScissors, pScissors + scissorCount);
-        return [=](VkCommandBuffer target, uint32_t) {
-            if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
-            TBDRBarrierOptimizer::get().on_cmd_action(target);
-            fn(target, firstScissor, scissorCount, owned.data());
-            vkfix::DiscardStateRepair::get().scissor(device, target, firstScissor, scissorCount, owned.data());
-            return VK_SUCCESS;
-        };
-    })) return;
-    TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
-    if (fn) {
-        fn(commandBuffer, firstScissor, scissorCount, pScissors);
-        vkfix::DiscardStateRepair::get().scissor(device, commandBuffer, firstScissor, scissorCount, pScissors);
-    }
+    LayerManager::get().dispatch_cmd_set_scissor(commandBuffer, firstScissor, scissorCount, pScissors);
 }
 
 VK_LAYER_EXPORT void VKAPI_CALL vkCmdSetStencilCompareMask(VkCommandBuffer commandBuffer, VkStencilFaceFlags faceMask, uint32_t compareMask) {
-    auto device = LayerManager::get().get_device_for_cmd(commandBuffer);
-    auto fn = (PFN_vkCmdSetStencilCompareMask)get_real_proc(get_last_instance(), device, "vkCmdSetStencilCompareMask");
-    if (vkfix::MultiviewCommands::get().capture(commandBuffer, true, [=] {
-        return [=](VkCommandBuffer target, uint32_t) {
-            if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
-            TBDRBarrierOptimizer::get().on_cmd_action(target);
-            fn(target, faceMask, compareMask); return VK_SUCCESS;
-        };
-    })) return;
-    TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
-    if (fn) fn(commandBuffer, faceMask, compareMask);
+    LayerManager::get().dispatch_state_stencil_compare_mask(commandBuffer, faceMask, compareMask);
 }
 
 VK_LAYER_EXPORT void VKAPI_CALL vkCmdSetStencilReference(VkCommandBuffer commandBuffer, VkStencilFaceFlags faceMask, uint32_t reference) {
-    auto device = LayerManager::get().get_device_for_cmd(commandBuffer);
-    auto fn = (PFN_vkCmdSetStencilReference)get_real_proc(get_last_instance(), device, "vkCmdSetStencilReference");
-    if (vkfix::MultiviewCommands::get().capture(commandBuffer, true, [=] {
-        return [=](VkCommandBuffer target, uint32_t) {
-            if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
-            TBDRBarrierOptimizer::get().on_cmd_action(target);
-            fn(target, faceMask, reference); return VK_SUCCESS;
-        };
-    })) return;
-    TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
-    if (fn) fn(commandBuffer, faceMask, reference);
+    LayerManager::get().dispatch_state_stencil_reference(commandBuffer, faceMask, reference);
 }
 
 VK_LAYER_EXPORT void VKAPI_CALL vkCmdSetStencilWriteMask(VkCommandBuffer commandBuffer, VkStencilFaceFlags faceMask, uint32_t writeMask) {
-    auto device = LayerManager::get().get_device_for_cmd(commandBuffer);
-    auto fn = (PFN_vkCmdSetStencilWriteMask)get_real_proc(get_last_instance(), device, "vkCmdSetStencilWriteMask");
-    if (vkfix::MultiviewCommands::get().capture(commandBuffer, true, [=] {
-        return [=](VkCommandBuffer target, uint32_t) {
-            if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
-            TBDRBarrierOptimizer::get().on_cmd_action(target);
-            fn(target, faceMask, writeMask); return VK_SUCCESS;
-        };
-    })) return;
-    TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
-    if (fn) fn(commandBuffer, faceMask, writeMask);
+    LayerManager::get().dispatch_state_stencil_write_mask(commandBuffer, faceMask, writeMask);
 }
 
 VK_LAYER_EXPORT void VKAPI_CALL vkCmdSetViewport(VkCommandBuffer commandBuffer, uint32_t firstViewport, uint32_t viewportCount, const VkViewport* pViewports) {
@@ -135,111 +46,89 @@ VK_LAYER_EXPORT void VKAPI_CALL vkCmdSetViewport(VkCommandBuffer commandBuffer, 
 }
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL vkCreateBufferView(VkDevice device, const VkBufferViewCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkBufferView* pView) {
-    auto fn = (PFN_vkCreateBufferView)get_real_proc(get_last_instance(), device, "vkCreateBufferView");
-    return fn ? fn(device, pCreateInfo, pAllocator, pView) : VK_ERROR_INITIALIZATION_FAILED;
+    return LayerManager::get().dispatch_create_buffer_view(device, pCreateInfo, pAllocator, pView);
 }
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL vkCreateEvent(VkDevice device, const VkEventCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkEvent* pEvent) {
-    auto fn = (PFN_vkCreateEvent)get_real_proc(get_last_instance(), device, "vkCreateEvent");
-    return fn ? fn(device, pCreateInfo, pAllocator, pEvent) : VK_ERROR_INITIALIZATION_FAILED;
+    return LayerManager::get().dispatch_create_event(device, pCreateInfo, pAllocator, pEvent);
 }
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL vkCreateFence(VkDevice device, const VkFenceCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkFence* pFence) {
-    auto fn = (PFN_vkCreateFence)get_real_proc(get_last_instance(), device, "vkCreateFence");
-    return fn ? fn(device, pCreateInfo, pAllocator, pFence) : VK_ERROR_INITIALIZATION_FAILED;
+    return LayerManager::get().dispatch_create_fence(device, pCreateInfo, pAllocator, pFence);
 }
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL vkCreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkQueryPool* pQueryPool) {
-    auto fn = (PFN_vkCreateQueryPool)get_real_proc(get_last_instance(), device, "vkCreateQueryPool");
-    return fn ? fn(device, pCreateInfo, pAllocator, pQueryPool) : VK_ERROR_INITIALIZATION_FAILED;
+    return LayerManager::get().dispatch_create_query_pool(device, pCreateInfo, pAllocator, pQueryPool);
 }
 
 VK_LAYER_EXPORT void VKAPI_CALL vkDestroyBufferView(VkDevice device, VkBufferView bufferView, const VkAllocationCallbacks* pAllocator) {
-    auto fn = (PFN_vkDestroyBufferView)get_real_proc(get_last_instance(), device, "vkDestroyBufferView");
-    if (fn) fn(device, bufferView, pAllocator);
+    LayerManager::get().dispatch_destroy_buffer_view(device, bufferView, pAllocator);
 }
 
 VK_LAYER_EXPORT void VKAPI_CALL vkDestroyEvent(VkDevice device, VkEvent event, const VkAllocationCallbacks* pAllocator) {
-    auto fn = (PFN_vkDestroyEvent)get_real_proc(get_last_instance(), device, "vkDestroyEvent");
-    if (fn) fn(device, event, pAllocator);
+    LayerManager::get().dispatch_destroy_event(device, event, pAllocator);
 }
 
 VK_LAYER_EXPORT void VKAPI_CALL vkDestroyFence(VkDevice device, VkFence fence, const VkAllocationCallbacks* pAllocator) {
-    auto fn = (PFN_vkDestroyFence)get_real_proc(get_last_instance(), device, "vkDestroyFence");
-    if (fn) fn(device, fence, pAllocator);
+    LayerManager::get().dispatch_destroy_fence(device, fence, pAllocator);
 }
 
 VK_LAYER_EXPORT void VKAPI_CALL vkDestroyQueryPool(VkDevice device, VkQueryPool queryPool, const VkAllocationCallbacks* pAllocator) {
-    auto fn = (PFN_vkDestroyQueryPool)get_real_proc(get_last_instance(), device, "vkDestroyQueryPool");
-    if (fn) fn(device, queryPool, pAllocator);
+    LayerManager::get().dispatch_destroy_query_pool(device, queryPool, pAllocator);
 }
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL vkFlushMappedMemoryRanges(VkDevice device, uint32_t memoryRangeCount, const VkMappedMemoryRange* pMemoryRanges) {
-    auto fn = (PFN_vkFlushMappedMemoryRanges)get_real_proc(get_last_instance(), device, "vkFlushMappedMemoryRanges");
-    return fn ? fn(device, memoryRangeCount, pMemoryRanges) : VK_ERROR_INITIALIZATION_FAILED;
+    return LayerManager::get().dispatch_flush_mapped_memory(device, memoryRangeCount, pMemoryRanges);
 }
 
 VK_LAYER_EXPORT void VKAPI_CALL vkGetBufferMemoryRequirements(VkDevice device, VkBuffer buffer, VkMemoryRequirements* pMemoryRequirements) {
-    auto fn = (PFN_vkGetBufferMemoryRequirements)get_real_proc(get_last_instance(), device, "vkGetBufferMemoryRequirements");
-    if (fn) fn(device, buffer, pMemoryRequirements);
+    LayerManager::get().dispatch_get_buffer_memory_requirements(device, buffer, pMemoryRequirements);
 }
 
 VK_LAYER_EXPORT void VKAPI_CALL vkGetDeviceMemoryCommitment(VkDevice device, VkDeviceMemory memory, VkDeviceSize* pCommittedMemoryInBytes) {
-    auto fn = (PFN_vkGetDeviceMemoryCommitment)get_real_proc(get_last_instance(), device, "vkGetDeviceMemoryCommitment");
-    if (fn) fn(device, memory, pCommittedMemoryInBytes);
+    LayerManager::get().dispatch_memory_commitment(device, memory, pCommittedMemoryInBytes);
 }
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL vkGetEventStatus(VkDevice device, VkEvent event) {
-    auto fn = (PFN_vkGetEventStatus)get_real_proc(get_last_instance(), device, "vkGetEventStatus");
-    return fn ? fn(device, event) : VK_ERROR_INITIALIZATION_FAILED;
+    return LayerManager::get().dispatch_event_status(device, event);
 }
 
 VK_LAYER_EXPORT void VKAPI_CALL vkGetImageMemoryRequirements(VkDevice device, VkImage image, VkMemoryRequirements* pMemoryRequirements) {
-    auto fn = (PFN_vkGetImageMemoryRequirements)get_real_proc(get_last_instance(), device, "vkGetImageMemoryRequirements");
-    if (fn) fn(device, image, pMemoryRequirements);
+    LayerManager::get().dispatch_get_image_memory_requirements(device, image, pMemoryRequirements);
 }
 
 VK_LAYER_EXPORT void VKAPI_CALL vkGetImageSparseMemoryRequirements(VkDevice device, VkImage image, uint32_t* pSparseMemoryRequirementCount, VkSparseImageMemoryRequirements* pSparseMemoryRequirements) {
-    auto fn = (PFN_vkGetImageSparseMemoryRequirements)get_real_proc(get_last_instance(), device, "vkGetImageSparseMemoryRequirements");
-    if (fn) fn(device, image, pSparseMemoryRequirementCount, pSparseMemoryRequirements);
+    LayerManager::get().dispatch_image_sparse_requirements(device, image, pSparseMemoryRequirementCount, pSparseMemoryRequirements);
 }
 
 VK_LAYER_EXPORT void VKAPI_CALL vkGetImageSubresourceLayout(VkDevice device, VkImage image, const VkImageSubresource* pSubresource, VkSubresourceLayout* pLayout) {
-    auto fn = (PFN_vkGetImageSubresourceLayout)get_real_proc(get_last_instance(), device, "vkGetImageSubresourceLayout");
-    if (fn) fn(device, image, pSubresource, pLayout);
+    LayerManager::get().dispatch_image_subresource_layout(device, image, pSubresource, pLayout);
 }
 
 VK_LAYER_EXPORT void VKAPI_CALL vkGetPhysicalDeviceSparseImageFormatProperties(VkPhysicalDevice physicalDevice, VkFormat format, VkImageType type, VkSampleCountFlagBits samples, VkImageUsageFlags usage, VkImageTiling tiling, uint32_t* pPropertyCount, VkSparseImageFormatProperties* pProperties) {
-    auto fn = (PFN_vkGetPhysicalDeviceSparseImageFormatProperties)get_real_proc(get_last_instance(), VK_NULL_HANDLE, "vkGetPhysicalDeviceSparseImageFormatProperties");
-    if (fn) fn(physicalDevice, format, type, samples, usage, tiling, pPropertyCount, pProperties);
+    LayerManager::get().dispatch_sparse_format(physicalDevice, format, type, samples, usage, tiling, pPropertyCount, pProperties);
 }
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL vkGetQueryPoolResults(VkDevice device, VkQueryPool queryPool, uint32_t firstQuery, uint32_t queryCount, size_t dataSize, void* pData, VkDeviceSize stride, VkQueryResultFlags flags) {
-    auto fn = (PFN_vkGetQueryPoolResults)get_real_proc(get_last_instance(), device, "vkGetQueryPoolResults");
-    return fn ? fn(device, queryPool, firstQuery, queryCount, dataSize, pData, stride, flags) : VK_ERROR_INITIALIZATION_FAILED;
+    return LayerManager::get().dispatch_query_results(device, queryPool, firstQuery, queryCount, dataSize, pData, stride, flags);
 }
 
 VK_LAYER_EXPORT void VKAPI_CALL vkGetRenderAreaGranularity(VkDevice device, VkRenderPass renderPass, VkExtent2D* pGranularity) {
-    auto fn = (PFN_vkGetRenderAreaGranularity)get_real_proc(get_last_instance(), device, "vkGetRenderAreaGranularity");
-    if (fn) fn(device, renderPass, pGranularity);
+    LayerManager::get().dispatch_get_render_area_granularity(device, renderPass, pGranularity);
 }
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL vkInvalidateMappedMemoryRanges(VkDevice device, uint32_t memoryRangeCount, const VkMappedMemoryRange* pMemoryRanges) {
-    auto fn = (PFN_vkInvalidateMappedMemoryRanges)get_real_proc(get_last_instance(), device, "vkInvalidateMappedMemoryRanges");
-    return fn ? fn(device, memoryRangeCount, pMemoryRanges) : VK_ERROR_INITIALIZATION_FAILED;
+    return LayerManager::get().dispatch_invalidate_mapped_memory(device, memoryRangeCount, pMemoryRanges);
 }
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL vkResetEvent(VkDevice device, VkEvent event) {
-    auto fn = (PFN_vkResetEvent)get_real_proc(get_last_instance(), device, "vkResetEvent");
-    return fn ? fn(device, event) : VK_ERROR_INITIALIZATION_FAILED;
+    return LayerManager::get().dispatch_reset_event(device, event);
 }
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL vkResetFences(VkDevice device, uint32_t fenceCount, const VkFence* pFences) {
-    auto fn = (PFN_vkResetFences)get_real_proc(get_last_instance(), device, "vkResetFences");
-    return fn ? fn(device, fenceCount, pFences) : VK_ERROR_INITIALIZATION_FAILED;
+    return LayerManager::get().dispatch_reset_fences(device, fenceCount, pFences);
 }
 
 VK_LAYER_EXPORT VkResult VKAPI_CALL vkSetEvent(VkDevice device, VkEvent event) {
-    auto fn = (PFN_vkSetEvent)get_real_proc(get_last_instance(), device, "vkSetEvent");
-    return fn ? fn(device, event) : VK_ERROR_INITIALIZATION_FAILED;
+    return LayerManager::get().dispatch_set_event(device, event);
 }

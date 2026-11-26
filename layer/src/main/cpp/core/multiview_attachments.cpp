@@ -1,6 +1,7 @@
 #include "multiview_attachments.h"
 #include "driver_loader.h"
 #include "volume_attachment.h"
+#include "layout_compat.h"
 #include <algorithm>
 #include <stdexcept>
 
@@ -38,11 +39,14 @@ void append_transition(std::vector<VkImageMemoryBarrier>& result, VkImageMemoryB
 }
 MultiviewViewResources::MultiviewViewResources(VkDevice device, const VkImageViewCreateInfo& info,
     std::shared_ptr<MultiviewImage> image, std::shared_ptr<const MultiviewConversion> conversion,
-    std::shared_ptr<VolumeAttachment> placeholder)
+    std::shared_ptr<VolumeAttachment> placeholder, bool native_view_usage, VkImage native_image, VkFormat native_format)
     : device_(device), info_(info), image_(std::move(image)), conversion_(std::move(conversion)),
       placeholder_(std::move(placeholder)),
       create_(proc<PFN_vkCreateImageView>(device, "vkCreateImageView")),
       destroy_(proc<PFN_vkDestroyImageView>(device, "vkDestroyImageView")) {
+    native_view_usage_ = native_view_usage;
+    native_image_ = native_image ? native_image : info.image;
+    native_format_ = native_format == VK_FORMAT_UNDEFINED ? info.format : native_format;
     info_.pNext = nullptr;
     for (auto p = static_cast<const VkBaseInStructure*>(info.pNext); p; p = p->pNext) {
         if (p->sType == VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO)
@@ -118,7 +122,30 @@ VkResult MultiviewViewResources::layout_barriers(uint32_t mask, bool used_elsewh
 void MultiviewViewResources::release() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (device_ && destroy_) for (const auto& slice : slices_) destroy_(device_, slice.second, nullptr);
+    if (device_ && destroy_ && sampled_view_) destroy_(device_,sampled_view_,nullptr);
+    if (device_ && destroy_ && input_view_) destroy_(device_,input_view_,nullptr);
+    sampled_view_ = input_view_ = VK_NULL_HANDLE;
     slices_.clear(); slice_count_.store(0, std::memory_order_relaxed); device_ = VK_NULL_HANDLE;
+}
+VkResult MultiviewViewResources::prepare_descriptor_views() {
+    if (!storage_swap_rb()) return VK_SUCCESS;
+    if (!device_ || !image_ || !image_->linear_aliases || !core_only_ || !create_ || !destroy_) return VK_ERROR_FEATURE_NOT_PRESENT;
+    const auto usage = usage_.value_or(image_->native_usage);
+    for (auto role : {VK_IMAGE_USAGE_SAMPLED_BIT,VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT}) {
+        if (!(usage & role)) continue;
+        VkImage parent{}; const auto status = image_->linear_aliases->view_image(info_.format,role,parent);
+        if (status != VK_SUCCESS) return status;
+        auto ci = info_; ci.image = parent; ci.pNext = nullptr;
+        VkImageView native{};
+        const auto created = create_(device_,&ci,nullptr,&native); if (created != VK_SUCCESS) return created;
+        (role == VK_IMAGE_USAGE_SAMPLED_BIT ? sampled_view_ : input_view_) = native;
+    }
+    return VK_SUCCESS;
+}
+VkImageView MultiviewViewResources::descriptor_view(VkDescriptorType type, VkImageView original) const {
+    if ((type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) && sampled_view_) return sampled_view_;
+    if (type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT && input_view_) return input_view_;
+    return original;
 }
 VkResult MultiviewViewResources::slice(uint32_t view, VkImageAspectFlags aspects, VkImageView& result) {
     if (auto* selected = AttachmentReplayScope::lookup(this)) return selected->slice(view,aspects,result);
@@ -141,6 +168,16 @@ VkResult MultiviewViewResources::make_view(std::optional<uint32_t> view, VkImage
     const auto found = slices_.find(key);
     if (found != slices_.end()) { result = found->second; return VK_SUCCESS; }
     VkImageViewCreateInfo ci = info_;
+    ci.image = native_image_;
+    if (storage_swap_rb()) {
+        // Framebuffer/input slices use the original view format and a parent
+        // with attachment permissions only; fixed-function color is unchanged.
+        if (!image_ || !image_->linear_aliases) return VK_ERROR_FEATURE_NOT_PRESENT;
+        const auto usage = usage_.value_or(image_->native_usage) &
+            (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
+        const auto status = image_->linear_aliases->view_image(info_.format,usage,ci.image);
+        if (status != VK_SUCCESS) return status;
+    }
     if (view) {
         ci.viewType = VK_IMAGE_VIEW_TYPE_2D;
         ci.subresourceRange.baseArrayLayer += *view;
@@ -148,7 +185,7 @@ VkResult MultiviewViewResources::make_view(std::optional<uint32_t> view, VkImage
     }
     ci.subresourceRange.aspectMask = aspects;
     VkImageViewUsageCreateInfo usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
-    if (usage_) { usage.usage = *usage_; ci.pNext = &usage; }
+    if (usage_ && native_view_usage_) { usage.usage = *usage_; ci.pNext = &usage; }
     // A conversion may be destroyed immediately after the original view was
     // created. Recreate from owned parameters instead of borrowing that handle.
     VkSamplerYcbcrConversionInfo conversion{VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO};
@@ -201,13 +238,13 @@ void MultiviewFramebufferResources::invalidate(const std::shared_ptr<MultiviewVi
 VkResult MultiviewFramebufferResources::native_framebuffer(
     const std::shared_ptr<MultiviewPassResources>& pass, uint32_t subpass, uint32_t view,
     bool first, bool last, bool aspects, const Views& bound, VkFramebuffer& result, const std::vector<uint32_t>& manual_layouts,
-    const std::vector<uint32_t>& general_attachments) {
+    const std::vector<uint32_t>& general_attachments, const std::vector<uint32_t>& linear_attachments) {
     result = VK_NULL_HANDLE;
     std::lock_guard<std::mutex> lock(mutex_);
     if (!device_ || !create_ || !destroy_ || !core_only_ || !pass || !pass->emulated() || bound.size() != count_)
         return VK_ERROR_FEATURE_NOT_PRESENT;
     try {
-        const auto chunk = pass->plan()->chunk(subpass, view, first, last, manual_layouts,general_attachments);
+        const auto chunk = pass->plan()->chunk(subpass, view, first, last, manual_layouts,general_attachments,linear_attachments);
         Views sources;
         for (auto original : chunk.original_attachments) {
             if (original >= bound.size() || !bound[original]) return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -216,11 +253,11 @@ VkResult MultiviewFramebufferResources::native_framebuffer(
         for (const auto& fb : native_)
             if (fb.pass == pass && fb.subpass == subpass && fb.view == view && fb.first == first &&
                 fb.last == last && fb.aspects == aspects && fb.attachments == sources && fb.manual_layouts == manual_layouts &&
-                fb.general_attachments == general_attachments) {
+                fb.general_attachments == general_attachments && fb.linear_attachments == linear_attachments) {
                 result = fb.handle; return VK_SUCCESS;
             }
         VkRenderPass native_pass{};
-        auto status = pass->native_pass(subpass, view, first, last, aspects, native_pass, manual_layouts,general_attachments);
+        auto status = pass->native_pass(subpass, view, first, last, aspects, native_pass, manual_layouts,general_attachments,linear_attachments);
         if (status != VK_SUCCESS) return status;
         std::vector<VkImageView> handles;
         for (const auto& source : sources) {
@@ -235,7 +272,7 @@ VkResult MultiviewFramebufferResources::native_framebuffer(
         VkFramebuffer native{};
         status = create_(device_, &ci, nullptr, &native);
         if (status != VK_SUCCESS) return status;
-        try { native_.push_back({pass, subpass, view, first, last, aspects, manual_layouts,general_attachments, std::move(sources), native}); }
+        try { native_.push_back({pass, subpass, view, first, last, aspects, manual_layouts,general_attachments,linear_attachments, std::move(sources), native}); }
         catch (...) { destroy_(device_, native, nullptr); throw; }
         result = native; return VK_SUCCESS;
     } catch (const std::bad_alloc&) { return VK_ERROR_OUT_OF_HOST_MEMORY; }
@@ -244,11 +281,13 @@ VkResult MultiviewFramebufferResources::native_framebuffer(
 }
 
 MultiviewAttachments& MultiviewAttachments::get() { static MultiviewAttachments registry; return registry; }
-void MultiviewAttachments::remember_image(VkDevice device, VkImage image, const VkImageCreateInfo& info, bool emulated_attachment) {
+void MultiviewAttachments::remember_image(VkDevice device, VkImage image, const VkImageCreateInfo& info,
+    bool emulated_attachment, std::shared_ptr<LinearImageAliases> linear_aliases) {
     auto record = std::make_shared<MultiviewImage>(MultiviewImage{image, info.imageType, info.mipLevels, info.arrayLayers, info.extent.depth});
     record->format = info.format; record->samples = info.samples; record->native_usage = info.usage;
     record->width = info.extent.width; record->height = info.extent.height;
     record->emulated_attachment = emulated_attachment;
+    record->linear_aliases = std::move(linear_aliases);
     std::lock_guard<std::mutex> lock(mutex_);
     images_[DeviceObjectKey::make(device, image)] = std::move(record);
 }
@@ -259,8 +298,8 @@ void MultiviewAttachments::remember_conversion(VkDevice device, VkSamplerYcbcrCo
     std::lock_guard<std::mutex> lock(mutex_);
     conversions_[DeviceObjectKey::make(device, conversion)] = std::move(record);
 }
-void MultiviewAttachments::remember_view(VkDevice device, VkImageView view, const VkImageViewCreateInfo& info,
-    std::shared_ptr<VolumeAttachment> placeholder) {
+VkResult MultiviewAttachments::remember_view(VkDevice device, VkImageView view, const VkImageViewCreateInfo& info,
+    std::shared_ptr<VolumeAttachment> placeholder, bool native_view_usage, VkImage native_image, VkFormat native_format) {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto image = images_.find(DeviceObjectKey::make(device, info.image));
     std::shared_ptr<const MultiviewConversion> conversion;
@@ -271,9 +310,12 @@ void MultiviewAttachments::remember_view(VkDevice device, VkImageView view, cons
             if (found != conversions_.end()) conversion = found->second;
         }
     auto record = std::make_shared<MultiviewViewResources>(device, info,
-        image == images_.end() ? nullptr : image->second, std::move(conversion),std::move(placeholder));
+        image == images_.end() ? nullptr : image->second, std::move(conversion),std::move(placeholder),native_view_usage,native_image,native_format);
+    const auto status = record->prepare_descriptor_views(); if (status != VK_SUCCESS) return status;
     auto& live = live_views_[device]; prune(live); live.push_back(record);
     views_[DeviceObjectKey::make(device, view)] = std::move(record);
+    if (native_format != VK_FORMAT_UNDEFINED && native_format != info.format) storage_swizzles_.fetch_add(1,std::memory_order_release);
+    return VK_SUCCESS;
 }
 void MultiviewAttachments::remember_framebuffer(VkDevice device, VkFramebuffer fb, const VkFramebufferCreateInfo& info) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -375,12 +417,19 @@ void MultiviewAttachments::invalidate_image_locked(VkDevice device, const std::s
 void MultiviewAttachments::forget_view(VkDevice device, VkImageView view) {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto found = views_.find(DeviceObjectKey::make(device, view));
-    if (found != views_.end()) { invalidate_view_locked(device, found->second); views_.erase(found); }
+    if (found != views_.end()) {
+        if (found->second->storage_swap_rb()) storage_swizzles_.fetch_sub(1,std::memory_order_release);
+        invalidate_view_locked(device, found->second); views_.erase(found);
+    }
 }
 void MultiviewAttachments::forget_image(VkDevice device, VkImage image) {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto found = images_.find(DeviceObjectKey::make(device, image));
-    if (found != images_.end()) { invalidate_image_locked(device, found->second); images_.erase(found); }
+    if (found != images_.end()) {
+        invalidate_image_locked(device, found->second);
+        if (found->second->linear_aliases) found->second->linear_aliases->release();
+        images_.erase(found);
+    }
 }
 void MultiviewAttachments::forget_conversion(VkDevice device, VkSamplerYcbcrConversion conversion) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -414,9 +463,13 @@ void MultiviewAttachments::forget_device(VkDevice device) {
         for (auto& weak : views->second) if (auto view = weak.lock()) view->release();
         live_views_.erase(views);
     }
+    for (const auto& entry : views_) if (entry.first.device == device && entry.second->storage_swap_rb())
+        storage_swizzles_.fetch_sub(1,std::memory_order_release);
     auto erase = [device](auto& map) {
         for (auto it = map.begin(); it != map.end();) if (it->first.device == device) it = map.erase(it); else ++it;
     };
+    for (auto& entry : images_) if (entry.first.device == device && entry.second->linear_aliases)
+        entry.second->linear_aliases->release();
     erase(framebuffers_); erase(views_); erase(images_); erase(conversions_); erase(swapchains_);
 }
 AttachmentReplayScope::AttachmentReplayScope(const Bindings* bindings) : previous_(replay_bindings) { replay_bindings = bindings; }
@@ -436,6 +489,30 @@ MultiviewViewResources* AttachmentReplayScope::lookup(const MultiviewViewResourc
 }
 VkImageLayout attachment_descriptor_layout(VkDevice device, VkImageView view, VkImageLayout layout) {
     const auto source = MultiviewAttachments::get().acquire_view(device,view);
+    if (source && source->image() && source->image()->linear_aliases) return LinearImageAliases::native_layout(layout);
     return source && source->image() && source->image()->emulated_attachment ? volume_native_layout(layout) : layout;
+}
+VkImageLayout attachment_image_layout(VkDevice device, VkImage image, VkImageLayout layout) {
+    const auto source = MultiviewAttachments::get().acquire_image(device,image);
+    return source && source->linear_aliases ? LinearImageAliases::native_layout(layout) : layout;
+}
+VkResult lower_attachment_barriers(VkDevice device, uint32_t count, const VkImageMemoryBarrier* input,
+    std::vector<VkImageMemoryBarrier>& result, VkMemoryBarrier& dependency) {
+    try {
+        result.reserve(result.size() + count);
+        for (uint32_t i = 0; i < count; ++i) {
+            auto barrier = input[i];
+            barrier.oldLayout = LayoutCompat::sanitize(barrier.oldLayout); barrier.newLayout = LayoutCompat::sanitize(barrier.newLayout);
+            const auto image = MultiviewAttachments::get().acquire_image(device,barrier.image);
+            if (image && image->linear_aliases) {
+                const auto status = image->linear_aliases->lower_barrier(barrier,result,dependency);
+                if (status != VK_SUCCESS) return status;
+            } else {
+                if (image) lower_volume_barrier(*image,barrier);
+                result.push_back(barrier);
+            }
+        }
+        return VK_SUCCESS;
+    } catch (const std::bad_alloc&) { return VK_ERROR_OUT_OF_HOST_MEMORY; }
 }
 }

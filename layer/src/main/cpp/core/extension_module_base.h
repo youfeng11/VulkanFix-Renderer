@@ -2,6 +2,7 @@
 #define EXTENSION_MODULE_BASE_H
 
 #include "device_native_cache.h"
+#include "backend/device_extension_query.h"
 #include "layer_module.h"
 #include "driver_loader.h"
 #include "native_instance_state.h"
@@ -32,19 +33,13 @@ public:
     uint32_t get_spec_version() const { return m_spec_version; }
 
     virtual bool is_phys_device_native(VkPhysicalDevice physDev) {
-        {
-            std::shared_lock<std::shared_mutex> lock(m_ext_mutex);
-            auto it = m_phys_native.find((uint64_t)(uintptr_t)physDev);
-            if (it != m_phys_native.end()) {
-                return it->second;
-            }
+        const auto physical = vkfix::state::InstanceState::get().physical_state(physDev);
+        if (physical) {
+            if (auto cached = physical->native_extension(m_extension_name)) return *cached;
         }
 
         bool native = query_native_support(physDev);
-        {
-            std::unique_lock<std::shared_mutex> lock(m_ext_mutex);
-            m_phys_native[(uint64_t)(uintptr_t)physDev] = native;
-        }
+        if (physical) native = physical->remember_native_extension(m_extension_name, native);
         if (!native) {
             LOGI("[%s] Device %p lacks native support, enabling emulation!", m_extension_name.c_str(), physDev);
         } else {
@@ -123,9 +118,10 @@ public:
 
 protected:
     virtual bool query_native_support(VkPhysicalDevice physDev) {
-        auto owner = vkfix::native_instance_for_physical(physDev);
+        const auto context = vkfix::native_physical_query_context(physDev);
+        auto owner = context ? context->instance : vkfix::native_instance_for_physical(physDev);
         if (!owner) owner = get_last_instance();
-        if (m_promoted_version > 0) {
+        if (m_promoted_version && (!context || context->target_api >= m_promoted_version)) {
             PFN_vkGetPhysicalDeviceProperties real_props =
                 (PFN_vkGetPhysicalDeviceProperties) get_real_proc(owner, VK_NULL_HANDLE, "vkGetPhysicalDeviceProperties");
             if (real_props) {
@@ -139,20 +135,7 @@ protected:
 
         PFN_vkEnumerateDeviceExtensionProperties real_fn =
             (PFN_vkEnumerateDeviceExtensionProperties) get_real_proc(owner, VK_NULL_HANDLE, "vkEnumerateDeviceExtensionProperties");
-        if (!real_fn) return false;
-
-        uint32_t count = 0;
-        if (real_fn(physDev, NULL, &count, NULL) == VK_SUCCESS && count > 0) {
-            std::vector<VkExtensionProperties> exts(count);
-            if (real_fn(physDev, NULL, &count, exts.data()) == VK_SUCCESS) {
-                for (const auto& e : exts) {
-                    if (strcmp(e.extensionName, m_extension_name.c_str()) == 0) {
-                        return true;
-                    }
-                }
-            }
-        }
-        return false;
+        return vkfix::backend::has_device_extension(physDev, m_extension_name.c_str(), real_fn);
     }
 
     virtual void on_pre_create_device_custom(
@@ -167,7 +150,6 @@ protected:
     uint32_t m_promoted_version{0};
 
     mutable std::shared_mutex m_ext_mutex;
-    std::unordered_map<uint64_t, bool> m_phys_native;
     std::unordered_map<uint64_t, bool> m_device_native;
 
     DeviceNativeCache m_native_cache;

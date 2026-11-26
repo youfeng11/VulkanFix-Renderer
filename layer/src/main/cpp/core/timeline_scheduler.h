@@ -1,5 +1,6 @@
 #pragma once
 #include "vk_common.h"
+#include "backend/timeline_dispatch.h"
 #include <functional>
 #include <memory>
 namespace vkfix {
@@ -11,7 +12,7 @@ class TimelineScheduler {
     static TimelineScheduler &get();
     TimelineScheduler();
     ~TimelineScheduler();
-    VkResult start(VkDevice device, const VkDeviceCreateInfo &info);
+    VkResult start(VkDevice device, const VkDeviceCreateInfo &info, const backend::TimelineDispatch&);
     void stop(VkDevice device);
     bool active(VkDevice device);
     VkResult error(VkDevice device);

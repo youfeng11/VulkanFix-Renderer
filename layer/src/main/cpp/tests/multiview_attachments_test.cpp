@@ -247,6 +247,13 @@ int main() {
     check(registry.acquire_view(device, converted)->slice(2, 0, slice) == VK_SUCCESS && conversion_creates == 1 &&
         last_model == VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709 && conversions.empty() &&
         views.at(slice).usage == VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT, "own usage and conversion parameters beyond original conversion lifetime");
+    const auto legacy_usage_view = handle<VkImageView>(0x740);
+    usage.usage = VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+    auto legacy_usage_info = vci; legacy_usage_info.pNext = &usage;
+    registry.remember_view(device,legacy_usage_view,legacy_usage_info,{},false);
+    check(registry.acquire_view(device,legacy_usage_view)->slice(2,0,slice) == VK_SUCCESS &&
+        !views.at(slice).usage && views.at(slice).info.subresourceRange.baseArrayLayer == legacy_usage_info.subresourceRange.baseArrayLayer + 2,
+        "legacy slice views keep their subresource selection without reintroducing an unenabled maintenance2 usage node");
 
     const auto swapchain = handle<VkSwapchainKHR>(0x800);
     const auto swap_image = handle<VkImage>(0x810);
@@ -315,6 +322,59 @@ int main() {
         check(ordinary_plan && !ordinary_plan->multiview && ordinary_plan->subpasses[0].view_mask == 0 &&
             ordinary_plan->replay_mask(0) == 1 && ordinary_plan->lifetimes[1].first[0] == 0,
             "ordinary layered pass has one replay group without fabricating a logical multiview mask");
+        const auto linear_chunk = ordinary_plan->chunk(0,0,true,true,{}, {}, {1});
+        check(linear_chunk.attachments.size() == 1 && linear_chunk.attachments[0].initialLayout == VK_IMAGE_LAYOUT_GENERAL &&
+            linear_chunk.attachments[0].finalLayout == VK_IMAGE_LAYOUT_GENERAL && linear_chunk.colors[0].layout == VK_IMAGE_LAYOUT_GENERAL,
+            "linear alias attachments stay GENERAL both at pass boundaries and in subpass references");
+        auto scope = ordinary_plan->initial_alias_scope(1,0);
+        check(scope.stages == VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT && !scope.access,
+            "an implicit initial dependency contributes TOP_OF_PIPE with no invented source writes");
+        VkSubpassDependency incoming{VK_SUBPASS_EXTERNAL,0,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,0};
+        auto scoped_ci = ordinary_ci; scoped_ci.dependencyCount = 1; scoped_ci.pDependencies = &incoming;
+        auto scoped_plan = MultiviewPassPlan::capture(&scoped_ci,true);
+        scope = scoped_plan->initial_alias_scope(1,0);
+        check(scope.stages == VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT && scope.access == VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            "explicit initial availability preserves COLOR_OUTPUT instead of waiting for unrelated transfer/compute stages");
+        incoming.srcStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        scope = MultiviewPassPlan::capture(&scoped_ci,true)->initial_alias_scope(1,0);
+        check(scope.stages == VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT && incoming.srcStageMask == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            "subpass ALL_COMMANDS means ALL_GRAPHICS and does not mutate the caller's dependency");
+        incoming.srcSubpass = 0;
+        incoming.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT; incoming.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+        scope = MultiviewPassPlan::capture(&scoped_ci,true)->initial_alias_scope(1,0);
+        check(scope.stages == VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT && !scope.access,
+            "a self dependency authorizes in-pass barriers without inventing an initial execution dependency");
+        VkAttachmentReference alias_refs[] = {{0,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},{1,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}};
+        VkSubpassDescription alias_subpasses[2]{}; VkAttachmentDescription alias_descriptions[2]{};
+        for (uint32_t i = 0; i < 2; ++i) {
+            alias_subpasses[i].pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            alias_subpasses[i].colorAttachmentCount = 1; alias_subpasses[i].pColorAttachments = &alias_refs[i];
+            alias_descriptions[i].format = VK_FORMAT_R8G8B8A8_UNORM; alias_descriptions[i].samples = VK_SAMPLE_COUNT_1_BIT;
+            alias_descriptions[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; alias_descriptions[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            alias_descriptions[i].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; alias_descriptions[i].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        }
+        VkSubpassDependency alias_deps[] = {
+            {VK_SUBPASS_EXTERNAL,0,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,0},
+            {VK_SUBPASS_EXTERNAL,1,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,0},
+            {0,1,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,0}};
+        auto alias_ci = ordinary_ci; alias_ci.pAttachments = alias_descriptions; alias_ci.subpassCount = 2; alias_ci.pSubpasses = alias_subpasses;
+        alias_ci.dependencyCount = 3; alias_ci.pDependencies = alias_deps;
+        auto alias_plan = MultiviewPassPlan::capture(&alias_ci,true);
+        check(alias_plan->initial_alias_scope(0,0).stages == VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            "unrelated attachments do not add another subpass's external compute availability to initial transitions");
+        alias_descriptions[0].flags = alias_descriptions[1].flags = VK_ATTACHMENT_DESCRIPTION_MAY_ALIAS_BIT;
+        alias_plan = MultiviewPassPlan::capture(&alias_ci,true);
+        scope = alias_plan->initial_alias_scope(0,0);
+        check(scope.stages == (VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) &&
+            scope.access == (VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT),
+            "MAY_ALIAS initial transitions wait for external availability of other aliased attachment uses too");
+        scope = alias_plan->initial_alias_scope(1,1);
+        check(scope.stages == (VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+            "incoming internal dependencies retain earlier subpass availability when another alias first becomes used");
         VkRenderPass ordinary_pass{};
         check(render_passes.create_fallback(device,&ordinary_ci,nullptr,&ordinary_pass,true,status,false,true) && status == VK_SUCCESS,
             "explicitly capture an ordinary legacy pass for attachment lowering");
@@ -335,6 +395,21 @@ int main() {
             views.at(frames.at(native).views[0]).info.subresourceRange.baseArrayLayer == 3 &&
             views.at(frames.at(native).views[0]).info.subresourceRange.layerCount == 45,
             "ordinary framebuffer preserves more than32 native layers and the original view base/range");
+        const auto ordinary_native = native;
+        const auto ordinary_resource = registry.acquire_framebuffer(device,ordinary_fb);
+        const auto pass_resource = render_passes.acquire(device,ordinary_pass);
+        check(ordinary_resource->native_framebuffer(pass_resource,0,0,true,true,true,ordinary_resource->attachments(),native,{}, {}, {1}) == VK_SUCCESS &&
+            native != ordinary_native && ordinary_resource->native_framebuffer(pass_resource,0,0,true,true,true,
+                ordinary_resource->attachments(),native) == VK_SUCCESS && native == ordinary_native,
+            "framebuffer/pass caches distinguish GENERAL alias references from ordinary attachment references");
+        const auto alias_view = handle<VkImageView>(0x970); const auto native_parent = handle<VkImage>(0x980);
+        registry.remember_view(device,alias_view,array_vi,{},false,native_parent);
+        VkImageView alias_slice{};
+        const auto logical_view = registry.acquire_view(device,alias_view);
+        check(logical_view->slice(2,0,alias_slice) == VK_SUCCESS && views.at(alias_slice).info.image == native_parent &&
+            logical_view->info().image == array && views.at(alias_slice).info.subresourceRange.baseArrayLayer == 5,
+            "private slices use the selected native alias while preserving the logical image identity and subresource range");
+        registry.forget_view(device,alias_view);
         transitions.clear();
         check(registry.acquire_view(device,array_view)->layout_barriers(1,false,VK_IMAGE_LAYOUT_GENERAL,
             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,transitions,40) == VK_SUCCESS && transitions.size() == 1 &&

@@ -561,7 +561,7 @@ public:
         VkResult& outResult) { return false; }
 
     virtual bool on_queue_present(
-        VkQueue queue,
+        VkDevice device, VkQueue queue,
         const VkPresentInfoKHR* pPresentInfo,
         VkResult& outResult) { return false; }
 
@@ -598,6 +598,8 @@ public:
         const VkAllocationCallbacks* pAllocator,
         VkSurfaceKHR* pSurface,
         VkResult& outResult) { return false; }
+
+    virtual bool is_synthetic_surface(VkInstance, VkSurfaceKHR) { return false; }
 
     virtual bool on_destroy_surface(
         VkInstance instance,

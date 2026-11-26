@@ -2,7 +2,7 @@
 #include "shader/storage_buffer_lowering.h"
 #include "shader/relaxed_block_layout.h"
 
-#include "vk_common.h"
+#include "core/vk_common.h"
 
 #include <spirv-tools/libspirv.hpp>
 #include <spirv/unified1/spirv.hpp>

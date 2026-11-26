@@ -1,13 +1,9 @@
 #pragma once
-#include "vk_common.h"
+#include "backend/shader_capabilities.h"
+#include <vulkan/vulkan.h>
 namespace vkfix {
-struct SubgroupBroadcastSupport {
-    uint32_t max_size = 0;
-    bool shuffle = false;
-    explicit operator bool() const {
-        return max_size != 0;
-    }
-};
 // Queries raw native properties, never the layer's promoted API version.
-SubgroupBroadcastSupport subgroup_broadcast_support(VkPhysicalDevice physical);
+bool subgroup_broadcast_rewrite_enabled();
+SubgroupBroadcastSupport query_subgroup_broadcast_support(VkPhysicalDevice physical,
+    PFN_vkGetPhysicalDeviceProperties2 query, bool variable_size);
 } // namespace vkfix

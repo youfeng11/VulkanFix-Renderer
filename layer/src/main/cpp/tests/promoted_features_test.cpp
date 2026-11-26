@@ -169,6 +169,19 @@ void *get_real_proc(VkInstance, VkDevice, const char *name) {
     return nullptr;
 }
 }
+static FeatureQueryDispatch test_feature_dispatch(VkPhysicalDevice physical) {
+  auto instance = vkfix::native_instance_for_physical(physical);
+  if (!instance) instance = get_last_instance();
+  const auto features2 = native_features2_proc(physical);
+  return {features2,
+          features2 ? nullptr : reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(
+              get_real_proc(instance, VK_NULL_HANDLE, "vkGetPhysicalDeviceFeatures")),
+          reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+              get_real_proc(instance, VK_NULL_HANDLE, "vkGetPhysicalDeviceProperties")),
+          reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+              get_real_proc(instance, VK_NULL_HANDLE, "vkEnumerateDeviceExtensionProperties")),
+          native_properties2_proc(physical)};
+}
 static const VkPhysicalDevice physical = (VkPhysicalDevice)(uintptr_t)0x11;
 static bool has_extension(const std::vector<const char *> &extensions, const char *name) {
     return std::count_if(extensions.begin(), extensions.end(),
@@ -181,7 +194,7 @@ int main() {
     f11.pNext = &f12;
     query.pNext = &f11;
     {
-        PromotedFeatureQuery promotion(physical, &query);
+        PromotedFeatureQuery promotion(physical, &query, test_feature_dispatch(physical));
         check(!vku::has_pnext(query.pNext, f11.sType) && !vku::has_pnext(query.pNext, f12.sType),
               "old driver receives individual feature structures, never 1.2 aggregates");
         features2(physical, &query);
@@ -214,14 +227,14 @@ int main() {
     VkDeviceCreateInfo broadcast_info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &broadcast_request};
     std::vector<const char*> broadcast_extensions;
     {
-        PromotedDeviceFeatures promotion(physical, broadcast_info, broadcast_extensions);
+        PromotedDeviceFeatures promotion(physical, broadcast_info, broadcast_extensions, test_feature_dispatch(physical));
         check(promotion.result() == VK_SUCCESS && !broadcast_info.pNext && broadcast_extensions.empty(),
               "dynamic broadcast enablement is consumed without sending a false native feature bit");
     }
     subgroup_size = 0;
     broadcast_info = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &broadcast_request};
     {
-        PromotedDeviceFeatures promotion(physical, broadcast_info, broadcast_extensions);
+        PromotedDeviceFeatures promotion(physical, broadcast_info, broadcast_extensions, test_feature_dispatch(physical));
         check(promotion.result() == VK_ERROR_FEATURE_NOT_PRESENT,
               "missing native subgroup properties reject dynamic broadcast enablement");
     }
@@ -241,7 +254,7 @@ int main() {
     std::vector<const char *> enabled{VK_KHR_8BIT_STORAGE_EXTENSION_NAME};
     auto created = original;
     {
-        PromotedDeviceFeatures promotion(physical, created, enabled);
+        PromotedDeviceFeatures promotion(physical, created, enabled, test_feature_dispatch(physical));
         check(promotion.result() == VK_SUCCESS,
               "independent int8-only and indexing-subset requests are supported");
         auto numeric = vku::find_pnext<VkPhysicalDeviceShaderFloat16Int8Features>(
@@ -260,7 +273,7 @@ int main() {
               "application input bytes and links remain unchanged while device creation is active");
         auto nested_info = original;
         std::vector<const char *> nested_extensions;
-        PromotedDeviceFeatures nested(physical, nested_info, nested_extensions);
+        PromotedDeviceFeatures nested(physical, nested_info, nested_extensions, test_feature_dispatch(physical));
         check(nested.result() == VK_SUCCESS && nested_info.pNext != created.pNext,
               "nested device creations own different promotion nodes");
     }
@@ -270,7 +283,7 @@ int main() {
     auto concurrent = [&] {
         auto info = original;
         std::vector<const char *> extensions;
-        PromotedDeviceFeatures promotion(physical, info, extensions);
+        PromotedDeviceFeatures promotion(physical, info, extensions, test_feature_dispatch(physical));
         if (promotion.result() == VK_SUCCESS && info.pNext != original.pNext)
             ++concurrent_ok;
     };
@@ -283,7 +296,7 @@ int main() {
     created = original;
     enabled.clear();
     {
-        PromotedDeviceFeatures promotion(physical, created, enabled);
+        PromotedDeviceFeatures promotion(physical, created, enabled, test_feature_dispatch(physical));
         check(promotion.result() == VK_ERROR_FEATURE_NOT_PRESENT,
               "unsupported enabled bit is rejected even when its extension exists");
     }
@@ -292,7 +305,7 @@ int main() {
     created = original;
     enabled.clear();
     {
-        PromotedDeviceFeatures promotion(physical, created, enabled);
+        PromotedDeviceFeatures promotion(physical, created, enabled, test_feature_dispatch(physical));
         check(promotion.result() == VK_SUCCESS && vku::has_pnext(created.pNext, f11.sType) &&
                   vku::has_pnext(created.pNext, f12.sType) && created.pNext != original.pNext,
               "native 1.2 keeps aggregate semantics but still owns its input copies");
@@ -304,7 +317,7 @@ int main() {
     legacy_info.pNext = &legacy;
     enabled.clear();
     {
-        PromotedDeviceFeatures promotion(physical, legacy_info, enabled);
+        PromotedDeviceFeatures promotion(physical, legacy_info, enabled, test_feature_dispatch(physical));
         check(promotion.result() == VK_SUCCESS &&
                   has_extension(enabled, VK_KHR_MULTIVIEW_EXTENSION_NAME),
               "1.0 driver receives the extension needed by a promoted 1.1 feature");
@@ -312,7 +325,7 @@ int main() {
     VkPhysicalDeviceFeatures2 legacy_query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     legacy_query.pNext = &legacy;
     {
-        PromotedFeatureQuery promotion(physical, &legacy_query);
+        PromotedFeatureQuery promotion(physical, &legacy_query, test_feature_dispatch(physical));
         features2(physical, &legacy_query);
     }
     check(legacy.multiview && !legacy.storageBuffer16BitAccess && !legacy.shaderDrawParameters,
@@ -325,7 +338,7 @@ int main() {
     legacy_info.pNext = &legacy_base;
     enabled.clear();
     {
-        PromotedDeviceFeatures promotion(physical, legacy_info, enabled);
+        PromotedDeviceFeatures promotion(physical, legacy_info, enabled, test_feature_dispatch(physical));
         check(promotion.result() == VK_SUCCESS && legacy_info.pEnabledFeatures &&
                   legacy_info.pEnabledFeatures->robustBufferAccess &&
                   !vku::has_pnext(legacy_info.pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2),
@@ -342,6 +355,20 @@ int main() {
         vkfix::remember_native_instance(query_instance,target,loader,names,{},VK_API_VERSION_1_2);
         vkfix::remember_physical_devices(query_instance,1,&physical);
     };
+    const char* external_extensions[] = {
+        VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME,
+        VK_KHR_EXTERNAL_FENCE_CAPABILITIES_EXTENSION_NAME,
+        VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME};
+    for (unsigned i = 0; i < 3; ++i) {
+        context(VK_API_VERSION_1_0,VK_API_VERSION_1_3,{external_extensions[i]});
+        const auto snapshot = vkfix::native_physical_query_context(physical);
+        using Route = vkfix::NativeQuery2Route;
+        check(snapshot && snapshot->query2 == Route::Legacy &&
+              snapshot->external_memory == (i == 0 ? Route::KHR : Route::Legacy) &&
+              snapshot->external_fence == (i == 1 ? Route::KHR : Route::Legacy) &&
+              snapshot->external_semaphore == (i == 2 ? Route::KHR : Route::Legacy),
+              "only the enabled external capability extension authorizes a KHR query");
+    }
     context(VK_API_VERSION_1_0,VK_API_VERSION_1_3,{});
     check(!native_features2_proc(physical) && !native_properties2_proc(physical),
           "known legacy instance ignores both nonnull unenabled query spellings");
@@ -350,7 +377,7 @@ int main() {
     guarded.pNext = &tail;
     VkPhysicalDeviceFeatures2 guarded_root{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,&guarded};
     {
-        PromotedFeatureQuery promotion(physical,&guarded_root);
+        PromotedFeatureQuery promotion(physical,&guarded_root, test_feature_dispatch(physical));
         promotion.query_native();
     }
     check(guarded_root.features.robustBufferAccess && !guarded.multiview && !guarded.protectedMemory &&
@@ -360,7 +387,7 @@ int main() {
     guarded = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES}; guarded.pNext = &tail;
     guarded_root = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,&guarded};
     {
-        PromotedFeatureQuery promotion(physical,&guarded_root);
+        PromotedFeatureQuery promotion(physical,&guarded_root, test_feature_dispatch(physical));
         promotion.query_native();
     }
     check(!core_features_calls && khr_features_calls && !forbidden_nodes && guarded.multiview && !guarded.protectedMemory &&
@@ -371,7 +398,10 @@ int main() {
     guarded_properties.pNext = &property_tail;
     VkPhysicalDeviceProperties2 properties_root{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,&guarded_properties};
     {
-        PromotedPropertyQuery promotion(physical,&properties_root);
+        PromotedPropertyQuery promotion(physical,&properties_root,
+            {query_instance, nullptr, [](void*, VkInstance instance, const char* name) {
+                return get_real_proc(instance,VK_NULL_HANDLE,name);
+            }, native_properties2_proc(physical)});
         check(promotion.native_api_version() == VK_API_VERSION_1_0,
               "native property transport ceiling follows application target rather than newer physical version");
         promotion.query_native();
@@ -384,7 +414,7 @@ int main() {
     VkDeviceCreateInfo protected_info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,&protected_request};
     enabled.clear();
     {
-        PromotedDeviceFeatures promotion(physical,protected_info,enabled);
+        PromotedDeviceFeatures promotion(physical,protected_info,enabled, test_feature_dispatch(physical));
         check(promotion.result() == VK_ERROR_FEATURE_NOT_PRESENT && protected_request.protectedMemory && !protected_request.pNext,
               "native 1.0 rejects protected-memory enablement even when the physical GPU advertises a newer API");
     }
@@ -393,7 +423,7 @@ int main() {
     VkDeviceCreateInfo multiview_info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,&multiview_request};
     enabled.clear();
     {
-        PromotedDeviceFeatures promotion(physical,multiview_info,enabled);
+        PromotedDeviceFeatures promotion(physical,multiview_info,enabled, test_feature_dispatch(physical));
         check(promotion.result() == VK_SUCCESS && has_extension(enabled,VK_KHR_MULTIVIEW_EXTENSION_NAME) &&
                   vku::has_pnext(multiview_info.pNext,VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES) && !multiview_request.pNext,
               "available native KHR multiview remains enableable through owned individual features on a 1.0 target");
@@ -407,7 +437,7 @@ int main() {
     multiview_info = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &multiview_request};
     enabled.clear();
     {
-        PromotedDeviceFeatures promotion(physical, multiview_info, enabled);
+        PromotedDeviceFeatures promotion(physical, multiview_info, enabled, test_feature_dispatch(physical));
         check(promotion.result() == VK_ERROR_FEATURE_NOT_PRESENT,
               "explicit opt-out rejects multiview when no native backend exists");
     }
@@ -415,7 +445,7 @@ int main() {
     multiview_info = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &multiview_request};
     enabled.clear();
     {
-        PromotedDeviceFeatures promotion(physical, multiview_info, enabled);
+        PromotedDeviceFeatures promotion(physical, multiview_info, enabled, test_feature_dispatch(physical));
         const auto* owned = vku::find_pnext<VkPhysicalDeviceMultiviewFeatures>(multiview_info.pNext,
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES);
         check(promotion.result() == VK_SUCCESS && owned && owned->multiview &&
@@ -426,7 +456,7 @@ int main() {
     multiview_info = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &multiview_request};
     enabled.clear();
     {
-        PromotedDeviceFeatures promotion(physical, multiview_info, enabled);
+        PromotedDeviceFeatures promotion(physical, multiview_info, enabled, test_feature_dispatch(physical));
         check(promotion.result() == VK_ERROR_FEATURE_NOT_PRESENT && multiview_request.multiviewGeometryShader,
               "basic software admission does not invent the optional multiview geometry-shader feature");
     }
@@ -435,7 +465,7 @@ int main() {
     multiview_info = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &multiview_request};
     enabled.clear();
     {
-        PromotedDeviceFeatures promotion(physical, multiview_info, enabled);
+        PromotedDeviceFeatures promotion(physical, multiview_info, enabled, test_feature_dispatch(physical));
         check(promotion.result() == VK_SUCCESS && has_extension(enabled, VK_KHR_MULTIVIEW_EXTENSION_NAME),
               "software admission preserves a supported native KHR multiview backend");
     }
@@ -445,7 +475,7 @@ int main() {
     guarded = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
     guarded_root = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,&guarded};
     {
-        PromotedFeatureQuery promotion(physical,&guarded_root);
+        PromotedFeatureQuery promotion(physical,&guarded_root, test_feature_dispatch(physical));
         promotion.query_native();
     }
     check(core_features_calls && !khr_features_calls && guarded.protectedMemory && !forbidden_nodes &&

@@ -70,7 +70,7 @@ bool PushDescriptorModule::is_phys_device_native(VkPhysicalDevice physDev) {
         if (!instance) instance=get_last_instance();
         const vkfix::NativeDriverProbes probes(instance, physDev, get_real_instance_proc_addr());
         const auto trust = probes.measure(vkfix::DriverProbe::PushDescriptor);
-        native=trust.verdict==vkfix::DriverProbeVerdict::Healthy;
+        native=!vkfix::select_driver_repair(trust,vkfix::AutomaticRepair::UntilNativeHealthy).enabled;
         LOGI("Driver probe push descriptor: %s (%s); native=%u",
              vkfix::driver_probe_verdict_name(trust.verdict), trust.detail.c_str(), unsigned(native));
     }
@@ -895,7 +895,7 @@ bool PushDescriptorModule::on_cmd_push_descriptor_set_with_template(
     return true;
 }
 
-bool PushDescriptorModule::on_queue_present(VkQueue queue, const VkPresentInfoKHR *pPresentInfo,
+bool PushDescriptorModule::on_queue_present(VkDevice device, VkQueue queue, const VkPresentInfoKHR *pPresentInfo,
                                             VkResult &outResult) {
     (void)queue;
     (void)pPresentInfo;

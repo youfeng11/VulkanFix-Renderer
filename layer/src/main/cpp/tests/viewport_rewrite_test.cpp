@@ -1,6 +1,6 @@
 #include <cstdint>
 #include "diagnostics/driver_post_shaders.h"
-#include "shader/shader_rewriter.h"
+#include "shader/viewport_pipeline.h"
 #include "dispatch_base_fixture.h"
 #include <cstdio>
 #include <vector>
@@ -18,6 +18,23 @@ void check(bool ok, const char *what) {
 int main() {
     std::vector<uint32_t> vertex(post_draw_vert,
                                  post_draw_vert + sizeof post_draw_vert / sizeof(uint32_t));
+    VkPipelineShaderStageCreateInfo stages[4]{};
+    stages[0].stage = VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[2].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[3].stage = VK_SHADER_STAGE_GEOMETRY_BIT;
+    VkGraphicsPipelineCreateInfo pipeline{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    pipeline.pStages = stages;
+    pipeline.stageCount = 3;
+    const auto tess = vkfix::shader::viewport_position_stage(pipeline);
+    check(tess && tess->index == 0 && tess->model == spv::ExecutionModelTessellationEvaluation,
+          "TES owns position even when the vertex stage comes later in the input array");
+    pipeline.stageCount = 4;
+    const auto geom = vkfix::shader::viewport_position_stage(pipeline);
+    check(geom && geom->index == 3 && geom->model == spv::ExecutionModelGeometry,
+          "geometry output wins over both vertex and tessellation output");
+    pipeline.stageCount = 1; pipeline.pStages = &stages[1];
+    check(!vkfix::shader::viewport_position_stage(pipeline), "fragment-only input has no position stage to rewrite");
     const auto original_size = vertex.size();
     check(ShaderRewriter::get().flip_position_y(vertex),
           "vertex shader with a direct Position store is rewritten");
@@ -95,6 +112,16 @@ int main() {
           "a ViewportIndex shader's Position store is rewritten");
     check(tools.Validate(viewport_index),
           "ViewportIndex flip module validates in Vulkan 1.1");
+    VkViewport slots[] = {{0,0,16,16,0,1}, {0,16,16,-16,0,1}};
+    VkPipelineViewportStateCreateInfo viewport_state{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    viewport_state.viewportCount = 2; viewport_state.pViewports = slots;
+    using vkfix::shader::StaticViewportAction;
+    check(vkfix::shader::static_viewport_action(viewport_state, vertex) == StaticViewportAction::AdjustUnusedSlots &&
+          vkfix::shader::static_viewport_action(viewport_state, viewport_index) == StaticViewportAction::FlipPosition,
+          "mixed static slots follow viewport zero or the shader's constant output index");
+    slots[0].height = -16;
+    check(vkfix::shader::static_viewport_action(viewport_state, viewport_index) == StaticViewportAction::FlipPosition,
+          "uniformly negative slots permit a single position rewrite");
     struct PositionCase { const uint32_t* words; size_t size; uint32_t model; };
     const PositionCase position_cases[] = {
         {post_viewport_stage_vert, sizeof post_viewport_stage_vert, 0},

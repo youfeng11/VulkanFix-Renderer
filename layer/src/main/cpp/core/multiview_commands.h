@@ -25,7 +25,7 @@ public:
     bool begin_pass(VkCommandBuffer, const VkRenderPassBeginInfo*, VkSubpassContents);
     bool next_subpass(VkCommandBuffer, VkSubpassContents);
     bool end_pass(VkCommandBuffer);
-    bool execute(VkCommandBuffer, uint32_t, const VkCommandBuffer*);
+    bool execute(VkCommandBuffer, uint32_t, const VkCommandBuffer*, const Replay& after_secondary = {});
     VkResult error(VkCommandBuffer);
     bool record_error(VkCommandBuffer, VkResult);
     void forget(VkCommandBuffer);

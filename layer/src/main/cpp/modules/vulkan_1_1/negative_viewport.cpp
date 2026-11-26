@@ -1,22 +1,18 @@
 #include "negative_viewport.h"
+#include "runtime/viewport_conversion.h"
+#include "core/input_pnext_copy.h"
 #include "core/discard_state_repair.h"
 #include "layer_manager.h"
-#include "driver_loader.h"
-#include "shader/shader_rewriter.h"
+#include "shader/viewport_pipeline.h"
 #include "shader_module_cache.h"
-#include "native_instance_state.h"
 #include "vk_common.h"
 
-#include <cstdlib>
 #include <cstring>
 #include <vector>
 
 REGISTER_LAYER_MODULE(NegativeViewportModule);
 
 namespace {
-vkfix::DeviceObjectKey pipeline_key(VkDevice device, VkPipeline pipeline) {
-    return vkfix::DeviceObjectKey::make(device, pipeline);
-}
 bool uses_dynamic_viewport(const VkGraphicsPipelineCreateInfo &createInfo) {
     const auto *dynamic = createInfo.pDynamicState;
     if (!dynamic || !dynamic->pDynamicStates) return false;
@@ -28,37 +24,6 @@ bool uses_dynamic_viewport(const VkGraphicsPipelineCreateInfo &createInfo) {
     return false;
 }
 } // namespace
-
-bool NegativeViewportModule::native_support(VkPhysicalDevice physicalDevice) const {
-    const char *force = getenv("VULKAN_FIX_EMULATE_NEGATIVE_VIEWPORT");
-    if (force && (!strcmp(force, "1") || strcasecmp(force, "true") == 0 ||
-                  strcasecmp(force, "force") == 0))
-        return false;
-    VkInstance instance = vkfix::native_instance_for_physical(physicalDevice);
-    if (instance == VK_NULL_HANDLE) instance = get_last_instance();
-    auto properties = (PFN_vkGetPhysicalDeviceProperties)get_real_proc(
-        instance, VK_NULL_HANDLE, "vkGetPhysicalDeviceProperties");
-    if (properties) {
-        VkPhysicalDeviceProperties props{};
-        properties(physicalDevice, &props);
-        if (props.apiVersion >= VK_API_VERSION_1_1) return true;
-    }
-    auto enumerate = (PFN_vkEnumerateDeviceExtensionProperties)get_real_proc(
-        instance, VK_NULL_HANDLE, "vkEnumerateDeviceExtensionProperties");
-    if (!enumerate) return false;
-    uint32_t count = 0;
-    if (enumerate(physicalDevice, nullptr, &count, nullptr) != VK_SUCCESS || !count)
-        return false;
-    std::vector<VkExtensionProperties> extensions(count);
-    if (enumerate(physicalDevice, nullptr, &count, extensions.data()) != VK_SUCCESS)
-        return false;
-    for (const auto &extension : extensions) {
-        if (!strcmp(extension.extensionName, "VK_KHR_maintenance1") ||
-            !strcmp(extension.extensionName, "VK_AMD_negative_viewport_height"))
-            return true;
-    }
-    return false;
-}
 
 bool NegativeViewportModule::has_negative_static_viewport(
     const VkGraphicsPipelineCreateInfo &createInfo) const {
@@ -76,69 +41,42 @@ bool NegativeViewportModule::has_dynamic_viewport(
            createInfo.pStages && createInfo.stageCount > 0;
 }
 
-void NegativeViewportModule::on_post_create_device(VkPhysicalDevice physicalDevice,
+void NegativeViewportModule::on_post_create_device(VkPhysicalDevice,
                                                    VkDevice device, VkResult result,
                                                    void *) {
     if (result != VK_SUCCESS || device == VK_NULL_HANDLE) return;
-    // The current policy selects the fallback on every device. The native
-    // capability below is diagnostic information, not evidence of a driver defect.
-    const bool emulate = true;
-    LOGI("NegativeViewport: post device emulate=%d native=%d", int(emulate),
-         int(native_support(physicalDevice)));
     std::lock_guard<std::mutex> lock(m_mutex);
-    m_emulate[(uint64_t)(uintptr_t)device] = emulate;
+    m_devices.try_emplace(device);
 }
 
 bool NegativeViewportModule::is_device_emulating(VkDevice device) const {
     std::lock_guard<std::mutex> lock(m_mutex);
-    auto it = m_emulate.find((uint64_t)(uintptr_t)device);
-    return it != m_emulate.end() && it->second;
+    return m_devices.count(device) != 0;
 }
 
 void NegativeViewportModule::on_destroy_device(VkDevice device) {
-    auto destroy = (PFN_vkDestroyShaderModule)get_real_proc(
-        get_last_instance(), device, "vkDestroyShaderModule");
-    auto destroy_pipeline = (PFN_vkDestroyPipeline)get_real_proc(
-        get_last_instance(), device, "vkDestroyPipeline");
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_emulate.erase((uint64_t)(uintptr_t)device);
-    for (auto it = m_variants.begin(); it != m_variants.end();) {
-        if (it->first.device == device) {
-            if (destroy_pipeline) destroy_pipeline(device, it->second, nullptr);
-            it = m_variants.erase(it);
-        } else ++it;
-    }
-    for (auto it = m_pipeline_uses_viewport_index.begin(); it != m_pipeline_uses_viewport_index.end();)
-        if (it->first.device == device) it = m_pipeline_uses_viewport_index.erase(it); else ++it;
-    for (auto it = m_pipeline_constant_viewport.begin(); it != m_pipeline_constant_viewport.end();)
-        if (it->first.device == device) it = m_pipeline_constant_viewport.erase(it); else ++it;
-    for (auto it = m_cmd_devices.begin(); it != m_cmd_devices.end();) {
-        if (it->second == device) {
-            m_cmd_pipeline.erase(it->first);
-            m_cmd_negative.erase(it->first);
-            m_cmd_positive.erase(it->first);
-            it = m_cmd_devices.erase(it);
-        } else ++it;
-    }
-    for (auto it = m_pending.begin(); it != m_pending.end();) {
-        if (it->second.device == device) {
-            if (destroy && it->second.module) destroy(device, it->second.module, nullptr);
-            it = m_pending.erase(it);
-        } else {
-            ++it;
+    decltype(m_devices)::node_type retired;
+    {
+        std::lock_guard lock(m_mutex);
+        retired = m_devices.extract(device);
+        for (auto it = m_recordings.begin(); it != m_recordings.end();) {
+            if (it->second.device == device) it = m_recordings.erase(it);
+            else ++it;
         }
     }
+    if (retired.empty()) return;
+    const auto& objects = retired.mapped();
+    for (const auto& item : objects.variants)
+        if (item.second.handle) objects.destroy_pipeline(device, item.second.handle, nullptr);
+    for (const auto& item : objects.pending)
+        objects.destroy_shader(device, item.second.module, nullptr);
 }
 
 bool NegativeViewportModule::needs_pipeline_interception(
     VkDevice device, uint32_t createInfoCount,
     const VkGraphicsPipelineCreateInfo *pCreateInfos) {
     if (!device || !pCreateInfos) return false;
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        auto it = m_emulate.find((uint64_t)(uintptr_t)device);
-        if (it == m_emulate.end() || !it->second) return false;
-    }
+    if (!is_device_emulating(device)) return false;
     for (uint32_t i = 0; i < createInfoCount; ++i)
         if (has_negative_static_viewport(pCreateInfos[i]) ||
             has_dynamic_viewport(pCreateInfos[i]))
@@ -153,155 +91,109 @@ void NegativeViewportModule::on_modify_pipeline_create_info(
     const bool dynamic = has_dynamic_viewport(createInfo);
     if ((!static_negative && !dynamic) || !createInfo.pStages || createInfo.stageCount == 0)
         return;
-    // Viewport mapping follows the last pre-rasterization stage. Flipping VS
-    // outputs can change later shader calculations and misses positions rebuilt
-    // by TES/GS. Stage-array order does not define execution order.
-    int position_stage = -1;
-    uint32_t execution_model = 0, rank = 0;
-    for (uint32_t i = 0; i < createInfo.stageCount; ++i) {
-        const auto stage = createInfo.pStages[i].stage;
-        const uint32_t candidate = stage == VK_SHADER_STAGE_GEOMETRY_BIT ? 3 :
-            stage == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT ? 2 :
-            stage == VK_SHADER_STAGE_VERTEX_BIT ? 1 : 0;
-        if (candidate > rank) {
-            position_stage = int(i); rank = candidate;
-            execution_model = candidate == 1 ? 0 : candidate;
-        }
-    }
-    if (position_stage < 0) return;
+    const auto position = vkfix::shader::viewport_position_stage(createInfo);
+    if (!position) return;
+    const auto& stage = createInfo.pStages[position->index];
 
     std::vector<uint32_t> code;
     if (!vkfix::ShaderModuleCache::get().copy(
-            device, createInfo.pStages[position_stage].module, code))
+            device, stage.module, code))
         return;
 
-    auto adjust_negative_viewports = [&]() -> bool {
-        auto *viewport_state = (VkPipelineViewportStateCreateInfo *)malloc(
-            sizeof(VkPipelineViewportStateCreateInfo));
-        auto *viewports = (VkViewport *)malloc(
-            sizeof(VkViewport) * createInfo.pViewportState->viewportCount);
-        if (!viewport_state || !viewports) {
-            if (viewport_state) free(viewport_state);
-            if (viewports) free(viewports);
-            return false;
-        }
-        *viewport_state = *createInfo.pViewportState;
-        memcpy(viewports, createInfo.pViewportState->pViewports,
-               sizeof(VkViewport) * createInfo.pViewportState->viewportCount);
-        for (uint32_t i = 0; i < createInfo.pViewportState->viewportCount; ++i) {
-            if (viewports[i].height < 0.0f) {
-                viewports[i].y += viewports[i].height;
-                viewports[i].height = -viewports[i].height;
-            }
-        }
-        viewport_state->pViewports = viewports;
-        createInfo.pViewportState = viewport_state;
-        allocationsToFree.push_back(viewport_state);
-        allocationsToFree.push_back(viewports);
-        return true;
-    };
-
-    if (!dynamic && static_negative) {
-        bool all_negative = true;
-        for (uint32_t i = 0; i < createInfo.pViewportState->viewportCount; ++i)
-            if (createInfo.pViewportState->pViewports[i].height >= 0.0f)
-                all_negative = false;
-        const bool uses_index = ShaderRewriter::uses_viewport_index(code);
-        if (uses_index && !all_negative) {
-            uint32_t constant_index = 0;
-            if (!ShaderRewriter::constant_viewport_index(code, constant_index) ||
-                constant_index >= createInfo.pViewportState->viewportCount)
-                return; // cannot split by a dynamic viewport index
-            if (createInfo.pViewportState->pViewports[constant_index].height >= 0.0f) {
-                adjust_negative_viewports();
-                return;
-            }
-        }
-        if (!uses_index &&
-            createInfo.pViewportState->pViewports[0].height >= 0.0f) {
-            // Without gl_ViewportIndex only viewport 0 is sampled. Keep the
-            // shader untouched and make the unused negative slots valid.
-            adjust_negative_viewports();
+    if (!dynamic) {
+        using vkfix::shader::StaticViewportAction;
+        const auto action = vkfix::shader::static_viewport_action(*createInfo.pViewportState, code);
+        if (action == StaticViewportAction::KeepOriginal) return;
+        if (action == StaticViewportAction::AdjustUnusedSlots) {
+            if (auto* state = vkfix::runtime::copy_positive_height_viewports(*createInfo.pViewportState, allocationsToFree))
+                createInfo.pViewportState = state;
             return;
         }
     }
 
     if (!ShaderRewriter::get().flip_position_y(code,
-            createInfo.pStages[position_stage].pName, execution_model)) return;
+            stage.pName, position->model)) return;
 
-    auto *stages = (VkPipelineShaderStageCreateInfo *)malloc(
-        sizeof(VkPipelineShaderStageCreateInfo) * createInfo.stageCount);
-    if (!stages) return;
-    memcpy(stages, createInfo.pStages,
-           sizeof(VkPipelineShaderStageCreateInfo) * createInfo.stageCount);
-    allocationsToFree.push_back(stages);
-    createInfo.pStages = stages;
+    VkPipelineShaderStageCreateInfo* stages = nullptr;
+    VkPipelineViewportStateCreateInfo* viewport_state = nullptr;
+    if (!dynamic) {
+        allocationsToFree.reserve(allocationsToFree.size() + 3);
+        viewport_state = vkfix::runtime::copy_positive_height_viewports(*createInfo.pViewportState, allocationsToFree);
+        if (!viewport_state) return;
+        stages = static_cast<VkPipelineShaderStageCreateInfo*>(std::calloc(createInfo.stageCount, sizeof(*stages)));
+        if (!stages) return;
+        memcpy(stages, createInfo.pStages, sizeof(*stages) * createInfo.stageCount);
+        allocationsToFree.push_back(stages);
+    }
 
     VkShaderModuleCreateInfo module_ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     module_ci.codeSize = code.size() * sizeof(uint32_t);
     module_ci.pCode = code.data();
-    auto create = (PFN_vkCreateShaderModule)get_real_proc(
-        get_last_instance(), device, "vkCreateShaderModule");
-    if (!create) return;
-    VkShaderModule patched = VK_NULL_HANDLE;
+    const auto& native = LayerManager::get().get_dispatch_table(device);
+    const auto create = native.CreateShaderModule;
+    const auto destroy = native.DestroyShaderModule;
+    if (!create || !destroy || (dynamic && (!native.CreateGraphicsPipelines || !native.DestroyPipeline))) return;
+    const auto create_pipeline = native.CreateGraphicsPipelines;
+    const auto destroy_pipeline = native.DestroyPipeline;
+    VkShaderModule patched{};
     if (create(device, &module_ci, nullptr, &patched) != VK_SUCCESS || !patched) return;
+    auto remember = [&](Pending pending) {
+        try {
+            std::lock_guard lock(m_mutex);
+            auto& objects = m_devices.at(device);
+            objects.destroy_shader = destroy;
+            objects.destroy_pipeline = destroy_pipeline;
+            objects.create_pipeline = create_pipeline;
+            objects.pending.emplace(&createInfo, pending);
+        } catch (...) {
+            destroy(device, patched, nullptr);
+            throw;
+        }
+    };
     if (dynamic) {
         const bool uses_index = ShaderRewriter::uses_viewport_index(code);
-        uint32_t constant_viewport = UINT32_MAX;
-        if (uses_index) ShaderRewriter::constant_viewport_index(code, constant_viewport);
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_pending[&createInfo] = {device, patched, true, uses_index, constant_viewport};
-        m_pending[&createInfo].stage = createInfo.pStages[position_stage].stage;
+        uint32_t index = UINT32_MAX;
+        if (uses_index) ShaderRewriter::constant_viewport_index(code, index);
+        remember({patched, true, uses_index, index, stage.stage});
         return;
     }
 
-    auto *viewport_state = (VkPipelineViewportStateCreateInfo *)malloc(
-        sizeof(VkPipelineViewportStateCreateInfo));
-    auto *viewports = (VkViewport *)malloc(
-        sizeof(VkViewport) * createInfo.pViewportState->viewportCount);
-    if (!viewport_state || !viewports) {
-        if (viewport_state) free(viewport_state);
-        if (viewports) free(viewports);
-        auto destroy = (PFN_vkDestroyShaderModule)get_real_proc(
-            get_last_instance(), device, "vkDestroyShaderModule");
-        if (destroy) destroy(device, patched, nullptr);
-        return;
-    }
-    *viewport_state = *createInfo.pViewportState;
-    memcpy(viewports, createInfo.pViewportState->pViewports,
-           sizeof(VkViewport) * createInfo.pViewportState->viewportCount);
-    for (uint32_t i = 0; i < createInfo.pViewportState->viewportCount; ++i) {
-        if (viewports[i].height < 0.0f) {
-            viewports[i].y += viewports[i].height;
-            viewports[i].height = -viewports[i].height;
-        }
-    }
-    viewport_state->pViewports = viewports;
+    remember({patched});
+    stages[position->index].module = patched;
+    createInfo.pStages = stages;
     createInfo.pViewportState = viewport_state;
-    stages[position_stage].module = patched;
-    allocationsToFree.push_back(viewport_state);
-    allocationsToFree.push_back(viewports);
-
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_pending[&createInfo] = {device, patched};
 }
 
 void NegativeViewportModule::on_post_create_graphics_pipelines(
     VkDevice device, uint32_t count, const VkGraphicsPipelineCreateInfo *pCreateInfos,
     const VkPipeline *pPipelines) {
     if (!pCreateInfos) return;
-    auto destroy = (PFN_vkDestroyShaderModule)get_real_proc(
-        get_last_instance(), device, "vkDestroyShaderModule");
-    auto create = (PFN_vkCreateGraphicsPipelines)get_real_proc(
-        get_last_instance(), device, "vkCreateGraphicsPipelines");
-    std::lock_guard<std::mutex> lock(m_mutex);
     for (uint32_t i = 0; i < count; ++i) {
-        auto it = m_pending.find(&pCreateInfos[i]);
-        if (it == m_pending.end()) continue;
-        const Pending pending = it->second;
-        m_pending.erase(it);
+        Pending pending{};
+        PFN_vkCreateGraphicsPipelines create{};
+        PFN_vkDestroyShaderModule destroy{};
+        PFN_vkDestroyPipeline destroy_pipeline{};
+        {
+            std::lock_guard lock(m_mutex);
+            auto owner = m_devices.find(device);
+            if (owner == m_devices.end()) return;
+            auto& objects = owner->second;
+            auto node = objects.pending.extract(&pCreateInfos[i]);
+            if (node.empty()) continue;
+            pending = node.mapped();
+            create = objects.create_pipeline;
+            destroy = objects.destroy_shader;
+            destroy_pipeline = objects.destroy_pipeline;
+        }
         if (pending.dynamic_variant && pPipelines && pPipelines[i] && create) {
             VkGraphicsPipelineCreateInfo ci = pCreateInfos[i];
+            vkfix::InputPNextCopy private_chain;
+            const auto copied = private_chain.private_graphics_chain(ci.pNext, ci.pNext);
+            if (copied != VK_SUCCESS) {
+                LOGW("NegativeViewport: cannot prepare private pipeline chain (%d)", int(copied));
+                destroy(device, pending.module, nullptr);
+                continue;
+            }
             ci.flags &= ~VK_PIPELINE_CREATE_DERIVATIVE_BIT;
             ci.basePipelineHandle = VK_NULL_HANDLE;
             ci.basePipelineIndex = -1;
@@ -322,13 +214,18 @@ void NegativeViewportModule::on_post_create_graphics_pipelines(
                 if (variant_result != VK_SUCCESS)
                     LOGW("NegativeViewport: dynamic variant creation failed (%d)",
                          int(variant_result));
-                if (variant_result == VK_SUCCESS && variant)
-                    m_variants[pipeline_key(device, pPipelines[i])] = variant;
-                m_pipeline_uses_viewport_index[pipeline_key(device, pPipelines[i])] =
-                    pending.uses_viewport_index;
-                m_pipeline_constant_viewport[pipeline_key(device, pPipelines[i])] =
-                    pending.constant_viewport;
                 free(stages);
+                if (variant_result == VK_SUCCESS && variant) {
+                    try {
+                        std::lock_guard lock(m_mutex);
+                        m_devices.at(device).variants.emplace(pPipelines[i], Variant{
+                            variant, pending.uses_viewport_index, pending.constant_viewport});
+                    } catch (...) {
+                        destroy_pipeline(device, variant, nullptr);
+                        destroy(device, pending.module, nullptr);
+                        throw;
+                    }
+                }
             }
         }
         if (destroy && pending.module) destroy(device, pending.module, nullptr);
@@ -336,34 +233,37 @@ void NegativeViewportModule::on_post_create_graphics_pipelines(
 }
 
 void NegativeViewportModule::on_destroy_pipeline(VkDevice device, VkPipeline pipeline) {
-    auto destroy = (PFN_vkDestroyPipeline)get_real_proc(
-        get_last_instance(), device, "vkDestroyPipeline");
-    std::lock_guard<std::mutex> lock(m_mutex);
-    const auto key = pipeline_key(device, pipeline);
-    m_pipeline_uses_viewport_index.erase(key);
-    m_pipeline_constant_viewport.erase(key);
-    auto it = m_variants.find(key);
-    if (it == m_variants.end()) return;
-    if (destroy) destroy(device, it->second, nullptr);
-    m_variants.erase(it);
+    VkPipeline variant{};
+    PFN_vkDestroyPipeline destroy{};
+    {
+        std::lock_guard lock(m_mutex);
+        auto owner = m_devices.find(device);
+        if (owner == m_devices.end()) return;
+        auto node = owner->second.variants.extract(pipeline);
+        if (node.empty()) return;
+        variant = node.mapped().handle;
+        destroy = owner->second.destroy_pipeline;
+    }
+    destroy(device, variant, nullptr);
 }
 
 void NegativeViewportModule::on_begin_command_buffer(VkCommandBuffer commandBuffer,
                                                       const VkCommandBufferBeginInfo *) {
+    forget_recording(commandBuffer);
+}
+
+void NegativeViewportModule::forget_recording(VkCommandBuffer commandBuffer) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    m_cmd_devices.erase((uint64_t)(uintptr_t)commandBuffer);
-    m_cmd_pipeline.erase((uint64_t)(uintptr_t)commandBuffer);
-    m_cmd_negative.erase((uint64_t)(uintptr_t)commandBuffer);
-    m_cmd_positive.erase((uint64_t)(uintptr_t)commandBuffer);
+    m_recordings.erase(commandBuffer);
 }
 
 void NegativeViewportModule::on_reset_command_buffer(VkCommandBuffer commandBuffer,
                                                       VkCommandBufferResetFlags) {
-    on_begin_command_buffer(commandBuffer, nullptr);
+    forget_recording(commandBuffer);
 }
 
 void NegativeViewportModule::on_free_command_buffers(VkDevice, uint32_t count, const VkCommandBuffer* commands) {
-    if (commands) for (uint32_t i = 0; i < count; ++i) on_begin_command_buffer(commands[i], nullptr);
+    if (commands) for (uint32_t i = 0; i < count; ++i) forget_recording(commands[i]);
 }
 
 void NegativeViewportModule::on_cmd_bind_pipeline(VkCommandBuffer commandBuffer,
@@ -372,65 +272,50 @@ void NegativeViewportModule::on_cmd_bind_pipeline(VkCommandBuffer commandBuffer,
     if (bindPoint != VK_PIPELINE_BIND_POINT_GRAPHICS) return;
     const auto device = LayerManager::get().get_device_for_cmd(commandBuffer);
     std::lock_guard<std::mutex> lock(m_mutex);
-    m_cmd_devices[(uint64_t)(uintptr_t)commandBuffer] = device;
-    m_cmd_pipeline[(uint64_t)(uintptr_t)commandBuffer] = pipeline;
+    auto& record = m_recordings[commandBuffer];
+    record.device = device;
+    record.pipeline = pipeline;
 }
 
 bool NegativeViewportModule::on_cmd_set_viewport(VkCommandBuffer commandBuffer,
                                                   uint32_t firstViewport, uint32_t count,
                                                   const VkViewport *pViewports) {
+    return apply_viewports(commandBuffer, firstViewport, count, pViewports, nullptr);
+}
+
+bool NegativeViewportModule::apply_viewports(VkCommandBuffer commandBuffer, uint32_t firstViewport, uint32_t count,
+                                            const VkViewport* pViewports, PFN_vkCmdSetViewportWithCount counted) {
     VkDevice device = LayerManager::get().get_device_for_cmd(commandBuffer);
     if (!is_device_emulating(device) || !pViewports) return false;
     std::vector<VkViewport> adjusted(pViewports, pViewports + count);
-    std::set<uint32_t> negative_slots;
-    std::set<uint32_t> positive_slots;
-    for (uint32_t i = 0; i < count; ++i) {
-        auto &viewport = adjusted[i];
-        if (viewport.height < 0.0f) {
-            viewport.y += viewport.height;
-            viewport.height = -viewport.height;
-            negative_slots.insert(firstViewport + i);
-        } else {
-            positive_slots.insert(firstViewport + i);
-        }
-    }
+    for (auto& viewport : adjusted) viewport = vkfix::runtime::positive_height_viewport(viewport);
     {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        const auto key = (uint64_t)(uintptr_t)commandBuffer;
-        auto current = m_cmd_pipeline.find(key);
-        if (current != m_cmd_pipeline.end()) {
-            const auto pkey = pipeline_key(device, current->second);
-            const bool uses_index = m_pipeline_uses_viewport_index[pkey];
-            const uint32_t constant = m_pipeline_constant_viewport[pkey];
-            if (uses_index && constant == UINT32_MAX) {
-                auto negatives = m_cmd_negative[key];
-                auto positives = m_cmd_positive[key];
-                for (uint32_t i = 0; i < count; ++i) {
-                    negatives.erase(firstViewport + i);
-                    positives.erase(firstViewport + i);
-                }
-                negatives.insert(negative_slots.begin(), negative_slots.end());
-                positives.insert(positive_slots.begin(), positive_slots.end());
-                if (!negatives.empty() && !positives.empty()) return false;
+        std::lock_guard lock(m_mutex);
+        const auto record = m_recordings.find(commandBuffer);
+        if (record != m_recordings.end() && record->second.pipeline) {
+            const auto owner = m_devices.find(device);
+            if (owner == m_devices.end()) return false;
+            const auto found = owner->second.variants.find(record->second.pipeline);
+            if (found != owner->second.variants.end() && found->second.uses_index &&
+                found->second.constant_index == UINT32_MAX &&
+                record->second.would_mix(firstViewport, count, pViewports, counted != nullptr)) {
+                if (counted) record->second.flipped.clear();
+                return false;
             }
         }
     }
-    auto real = (PFN_vkCmdSetViewport)get_real_proc(
-        get_last_instance(), device, "vkCmdSetViewport");
-    if (!real) return false;
-    real(commandBuffer, firstViewport, count, adjusted.data());
-    vkfix::DiscardStateRepair::get().viewport(device, commandBuffer, firstViewport, count, adjusted.data());
-    std::lock_guard<std::mutex> lock(m_mutex);
-    const auto key = (uint64_t)(uintptr_t)commandBuffer;
-    m_cmd_devices[key] = device;
-    auto &negatives = m_cmd_negative[key];
-    auto &positives = m_cmd_positive[key];
-    for (uint32_t i = 0; i < count; ++i) {
-        negatives.erase(firstViewport + i);
-        positives.erase(firstViewport + i);
+    if (counted) {
+        counted(commandBuffer, count, adjusted.data());
+    } else {
+        const auto real = LayerManager::get().get_dispatch_table(device).CmdSetViewport;
+        if (!real) return false;
+        real(commandBuffer, firstViewport, count, adjusted.data());
+        vkfix::DiscardStateRepair::get().viewport(device, commandBuffer, firstViewport, count, adjusted.data());
     }
-    negatives.insert(negative_slots.begin(), negative_slots.end());
-    positives.insert(positive_slots.begin(), positive_slots.end());
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto& record = m_recordings[commandBuffer];
+    record.device = device;
+    record.update(firstViewport, count, pViewports, counted != nullptr);
     return true;
 }
 
@@ -438,138 +323,73 @@ bool NegativeViewportModule::bind_variant(VkCommandBuffer commandBuffer, VkDevic
                                            VkPipeline &original, VkPipeline &variant) {
     device = LayerManager::get().get_device_for_cmd(commandBuffer);
     std::lock_guard<std::mutex> lock(m_mutex);
-    const auto key = (uint64_t)(uintptr_t)commandBuffer;
-    auto neg = m_cmd_negative.find(key);
-    if (neg == m_cmd_negative.end() || neg->second.empty()) return false;
-    auto current = m_cmd_pipeline.find(key);
-    if (current == m_cmd_pipeline.end()) return false;
-    original = current->second;
-    auto found = m_variants.find(pipeline_key(device, original));
-    if (found == m_variants.end()) return false;
-    const bool uses_index = m_pipeline_uses_viewport_index[pipeline_key(device, original)];
-    if (uses_index) {
-        const uint32_t constant = m_pipeline_constant_viewport[pipeline_key(device, original)];
-        if (constant != UINT32_MAX) {
-            if (!neg->second.count(constant)) return false;
-        } else {
-            auto pos = m_cmd_positive.find(key);
-            if (pos != m_cmd_positive.end() && !pos->second.empty()) return false;
-        }
-    } else if (!neg->second.count(0)) {
-        return false; // only viewport 0 is sampled without gl_ViewportIndex
-    }
-    variant = found->second;
+    const auto record = m_recordings.find(commandBuffer);
+    if (record == m_recordings.end() || record->second.device != device) return false;
+    original = record->second.pipeline;
+    const auto owner = m_devices.find(device);
+    if (owner == m_devices.end()) return false;
+    const auto found = owner->second.variants.find(original);
+    if (found == owner->second.variants.end()) return false;
+    if (!record->second.needs_flip(found->second.uses_index, found->second.constant_index)) return false;
+    variant = found->second.handle;
+    return true;
+}
+
+template<class DrawMember, class... Args>
+bool NegativeViewportModule::draw_with_variant(VkCommandBuffer command, DrawMember member, Args... args) {
+    VkDevice device{};
+    VkPipeline original{}, variant{};
+    if (!bind_variant(command, device, original, variant)) return false;
+    const auto& native = LayerManager::get().get_dispatch_table(device);
+    const auto bind = native.CmdBindPipeline;
+    const auto draw = native.*member;
+    if (!bind || !draw) return false;
+    bind(command, VK_PIPELINE_BIND_POINT_GRAPHICS, variant);
+    draw(command, args...);
+    bind(command, VK_PIPELINE_BIND_POINT_GRAPHICS, original);
     return true;
 }
 
 bool NegativeViewportModule::on_cmd_draw(VkCommandBuffer commandBuffer,
                                           uint32_t vertexCount, uint32_t instanceCount,
                                           uint32_t firstVertex, uint32_t firstInstance) {
-    VkDevice device = VK_NULL_HANDLE;
-    VkPipeline original = VK_NULL_HANDLE;
-    VkPipeline variant = VK_NULL_HANDLE;
-    if (!bind_variant(commandBuffer, device, original, variant)) return false;
-    auto bind = (PFN_vkCmdBindPipeline)get_real_proc(
-        get_last_instance(), device, "vkCmdBindPipeline");
-    auto draw = (PFN_vkCmdDraw)get_real_proc(
-        get_last_instance(), device, "vkCmdDraw");
-    if (!bind || !draw) return false;
-    bind(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, variant);
-    draw(commandBuffer, vertexCount, instanceCount, firstVertex, firstInstance);
-    bind(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, original);
-    return true;
+    return draw_with_variant(commandBuffer, &vkfix::backend::DeviceDispatchTable::CmdDraw,
+                             vertexCount, instanceCount, firstVertex, firstInstance);
 }
 
 bool NegativeViewportModule::on_cmd_draw_indexed(
     VkCommandBuffer commandBuffer, uint32_t indexCount, uint32_t instanceCount,
     uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance) {
-    VkDevice device = VK_NULL_HANDLE;
-    VkPipeline original = VK_NULL_HANDLE;
-    VkPipeline variant = VK_NULL_HANDLE;
-    if (!bind_variant(commandBuffer, device, original, variant)) return false;
-    auto bind = (PFN_vkCmdBindPipeline)get_real_proc(
-        get_last_instance(), device, "vkCmdBindPipeline");
-    auto draw = (PFN_vkCmdDrawIndexed)get_real_proc(
-        get_last_instance(), device, "vkCmdDrawIndexed");
-    if (!bind || !draw) return false;
-    bind(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, variant);
-    draw(commandBuffer, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
-    bind(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, original);
-    return true;
+    return draw_with_variant(commandBuffer, &vkfix::backend::DeviceDispatchTable::CmdDrawIndexed,
+                             indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
 }
 
 bool NegativeViewportModule::on_cmd_draw_indirect(
     VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
     uint32_t drawCount, uint32_t stride) {
-    VkDevice device = VK_NULL_HANDLE;
-    VkPipeline original = VK_NULL_HANDLE, variant = VK_NULL_HANDLE;
-    if (!bind_variant(commandBuffer, device, original, variant)) return false;
-    auto bind = (PFN_vkCmdBindPipeline)get_real_proc(
-        get_last_instance(), device, "vkCmdBindPipeline");
-    auto draw = (PFN_vkCmdDrawIndirect)get_real_proc(
-        get_last_instance(), device, "vkCmdDrawIndirect");
-    if (!bind || !draw) return false;
-    bind(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, variant);
-    draw(commandBuffer, buffer, offset, drawCount, stride);
-    bind(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, original);
-    return true;
+    return draw_with_variant(commandBuffer, &vkfix::backend::DeviceDispatchTable::CmdDrawIndirect,
+                             buffer, offset, drawCount, stride);
 }
 
 bool NegativeViewportModule::on_cmd_draw_indexed_indirect(
     VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
     uint32_t drawCount, uint32_t stride) {
-    VkDevice device = VK_NULL_HANDLE;
-    VkPipeline original = VK_NULL_HANDLE, variant = VK_NULL_HANDLE;
-    if (!bind_variant(commandBuffer, device, original, variant)) return false;
-    auto bind = (PFN_vkCmdBindPipeline)get_real_proc(
-        get_last_instance(), device, "vkCmdBindPipeline");
-    auto draw = (PFN_vkCmdDrawIndexedIndirect)get_real_proc(
-        get_last_instance(), device, "vkCmdDrawIndexedIndirect");
-    if (!bind || !draw) return false;
-    bind(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, variant);
-    draw(commandBuffer, buffer, offset, drawCount, stride);
-    bind(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, original);
-    return true;
+    return draw_with_variant(commandBuffer, &vkfix::backend::DeviceDispatchTable::CmdDrawIndexedIndirect,
+                             buffer, offset, drawCount, stride);
 }
 
 bool NegativeViewportModule::on_cmd_draw_indirect_count(
     VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
     VkBuffer countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount,
     uint32_t stride) {
-    VkDevice device = VK_NULL_HANDLE;
-    VkPipeline original = VK_NULL_HANDLE, variant = VK_NULL_HANDLE;
-    if (!bind_variant(commandBuffer, device, original, variant)) return false;
-    auto bind = (PFN_vkCmdBindPipeline)get_real_proc(
-        get_last_instance(), device, "vkCmdBindPipeline");
-    auto draw = (PFN_vkCmdDrawIndirectCount)get_real_proc(
-        get_last_instance(), device, "vkCmdDrawIndirectCount");
-    if (!draw)
-        draw = (PFN_vkCmdDrawIndirectCount)get_real_proc(
-            get_last_instance(), device, "vkCmdDrawIndirectCountKHR");
-    if (!bind || !draw) return false;
-    bind(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, variant);
-    draw(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
-    bind(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, original);
-    return true;
+    return draw_with_variant(commandBuffer, &vkfix::backend::DeviceDispatchTable::CmdDrawIndirectCount,
+                             buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
 }
 
 bool NegativeViewportModule::on_cmd_draw_indexed_indirect_count(
     VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
     VkBuffer countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount,
     uint32_t stride) {
-    VkDevice device = VK_NULL_HANDLE;
-    VkPipeline original = VK_NULL_HANDLE, variant = VK_NULL_HANDLE;
-    if (!bind_variant(commandBuffer, device, original, variant)) return false;
-    auto bind = (PFN_vkCmdBindPipeline)get_real_proc(
-        get_last_instance(), device, "vkCmdBindPipeline");
-    auto draw = (PFN_vkCmdDrawIndexedIndirectCount)get_real_proc(
-        get_last_instance(), device, "vkCmdDrawIndexedIndirectCount");
-    if (!draw)
-        draw = (PFN_vkCmdDrawIndexedIndirectCount)get_real_proc(
-            get_last_instance(), device, "vkCmdDrawIndexedIndirectCountKHR");
-    if (!bind || !draw) return false;
-    bind(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, variant);
-    draw(commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
-    bind(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, original);
-    return true;
+    return draw_with_variant(commandBuffer, &vkfix::backend::DeviceDispatchTable::CmdDrawIndexedIndirectCount,
+                             buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
 }

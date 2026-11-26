@@ -66,8 +66,17 @@ struct MultiviewPassPlan {
     // Only the last chunk resolves multisampled attachments. Non-final chunks
     // store their contents so barrier-driven splits do not discard them.
     Chunk chunk(uint32_t subpass, uint32_t view, bool first, bool last,
-        const std::vector<uint32_t>& manual_layouts = {}, const std::vector<uint32_t>& general_attachments = {}) const;
+        const std::vector<uint32_t>& manual_layouts = {}, const std::vector<uint32_t>& general_attachments = {},
+        const std::vector<uint32_t>& linear_attachments = {}) const;
     VkImageLayout attachment_layout(uint32_t attachment, uint32_t subpass) const;
+    struct InitialScope { VkPipelineStageFlags stages = 0; VkAccessFlags access = 0; };
+    static VkPipelineStageFlags dependency_stages(VkPipelineStageFlags stages) {
+        return stages & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT ?
+            (stages & ~VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT : stages;
+    }
+    // Source availability which an automatic initial transition must follow,
+    // including incoming dependencies and external uses of MAY_ALIAS peers.
+    InitialScope initial_alias_scope(uint32_t attachment, uint32_t first_subpass) const;
 private:
     void finish();
     VkImageLayout previous_layout(uint32_t attachment, uint32_t subpass, uint32_t view) const;
@@ -86,7 +95,7 @@ public:
     VkResult create_base(const VkAllocationCallbacks* allocator, bool native_input_aspects, VkRenderPass& result);
     VkResult native_pass(uint32_t subpass, uint32_t view, bool first, bool last,
                          bool native_input_aspects, VkRenderPass& result, const std::vector<uint32_t>& manual_layouts = {},
-                         const std::vector<uint32_t>& general_attachments = {});
+                         const std::vector<uint32_t>& general_attachments = {}, const std::vector<uint32_t>& linear_attachments = {});
     void release();
 private:
     std::mutex mutex_;
@@ -95,7 +104,7 @@ private:
     bool emulated_, native_device_group_;
     PFN_vkCreateRenderPass create_ = nullptr;
     PFN_vkDestroyRenderPass destroy_ = nullptr;
-    std::map<std::tuple<uint32_t, uint32_t, bool, bool, bool, std::vector<uint32_t>,std::vector<uint32_t>>, VkRenderPass> native_;
+    std::map<std::tuple<uint32_t, uint32_t, bool, bool, bool, std::vector<uint32_t>,std::vector<uint32_t>,std::vector<uint32_t>>, VkRenderPass> native_;
 };
 
 class MultiviewRenderPasses {

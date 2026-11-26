@@ -1,5 +1,5 @@
 #include "promoted_features.h"
-#include "driver_loader.h"
+#include "native_physical_query_proc.h"
 #include "native_instance_state.h"
 #include "subgroup_broadcast.h"
 #include "software_multiview.h"
@@ -66,6 +66,7 @@ const FeatureGroup *group_for(VkStructureType type) {
   return nullptr;
 }
 struct NativeFeatures {
+  vkfix::SubgroupBroadcastSupport broadcast{};
   uint32_t api = VK_API_VERSION_1_0;
   VkPhysicalDeviceVulkan11Features v11{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
@@ -84,19 +85,14 @@ struct NativeFeatures {
     return api >= group.promoted ||
            (*group.extension && extensions.count(group.extension));
   }
-  explicit NativeFeatures(VkPhysicalDevice physical) {
-    auto instance = vkfix::native_instance_for_physical(physical);
-    if (!instance)
-      instance = get_last_instance();
-    auto properties = (PFN_vkGetPhysicalDeviceProperties)get_real_proc(
-        instance, VK_NULL_HANDLE, "vkGetPhysicalDeviceProperties");
+  NativeFeatures(VkPhysicalDevice physical, FeatureQueryDispatch dispatch) {
+    const auto properties = dispatch.properties;
     if (properties) {
       VkPhysicalDeviceProperties p{};
       properties(physical, &p);
       api = vkfix::limit_native_device_api(physical,p.apiVersion);
     }
-    auto enumerate = (PFN_vkEnumerateDeviceExtensionProperties)get_real_proc(
-        instance, VK_NULL_HANDLE, "vkEnumerateDeviceExtensionProperties");
+    const auto enumerate = dispatch.extensions;
     if (enumerate)
       for (unsigned attempt = 0; attempt < 8; ++attempt) {
         uint32_t count = 0;
@@ -127,11 +123,10 @@ struct NativeFeatures {
           query.pNext = node;
         }
     }
-    if (auto query2 = native_features2_proc(physical))
-      query2(physical, &query);
-    else if (auto query1 = (PFN_vkGetPhysicalDeviceFeatures)get_real_proc(
-                 instance, VK_NULL_HANDLE, "vkGetPhysicalDeviceFeatures"))
-      query1(physical, &query.features);
+    if (dispatch.features2)
+      dispatch.features2(physical, &query);
+    else if (dispatch.features)
+      dispatch.features(physical, &query.features);
     base = query.features;
     if (api < VK_API_VERSION_1_2) {
       for (auto &node : nodes) {
@@ -161,8 +156,12 @@ struct NativeFeatures {
           v12.descriptorBindingStorageTexelBufferUpdateAfterBind &&
           v12.descriptorBindingUpdateUnusedWhilePending &&
           v12.descriptorBindingPartiallyBound && v12.runtimeDescriptorArray;
-      v12.subgroupBroadcastDynamicId =
-          bool(vkfix::subgroup_broadcast_support(physical));
+      if (api >= VK_API_VERSION_1_1 && vkfix::subgroup_broadcast_rewrite_enabled()) {
+        broadcast = vkfix::query_subgroup_broadcast_support(
+            physical, dispatch.properties2,
+            extensions.count(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME) != 0);
+        v12.subgroupBroadcastDynamicId = bool(broadcast);
+      }
     }
     v11.pNext = nullptr;
     v12.pNext = nullptr;
@@ -195,34 +194,8 @@ void add_extension(std::vector<const char *> &extensions, const char *name) {
 
 PFN_vkGetPhysicalDeviceFeatures2
 native_features2_proc(VkPhysicalDevice physical) {
-  if (auto context = vkfix::native_physical_query_context(physical)) {
-    if (context->query2 == vkfix::NativeQuery2Route::Legacy) return nullptr;
-    const auto* name = context->query2 == vkfix::NativeQuery2Route::Core
-        ? "vkGetPhysicalDeviceFeatures2" : "vkGetPhysicalDeviceFeatures2KHR";
-    if (auto gipa = get_real_instance_proc_addr())
-      return (PFN_vkGetPhysicalDeviceFeatures2)gipa(context->instance,name);
-    return (PFN_vkGetPhysicalDeviceFeatures2)get_real_proc(context->instance,VK_NULL_HANDLE,name);
-  }
-  // Untracked internal/mock handles retain their prior lookup behavior.
-  // Physical devices returned through either public enumeration have context.
-  auto instance = vkfix::native_instance_for_physical(physical);
-  if (!instance)
-    instance = get_last_instance();
-  if (auto instance_proc = get_real_instance_proc_addr()) {
-    auto query = (PFN_vkGetPhysicalDeviceFeatures2)instance_proc(
-        instance, "vkGetPhysicalDeviceFeatures2");
-    if (!query)
-      query = (PFN_vkGetPhysicalDeviceFeatures2)instance_proc(
-          instance, "vkGetPhysicalDeviceFeatures2KHR");
-    return query;
-  }
-  // Also supports deterministic mock-driver tests without loading a library.
-  auto query = (PFN_vkGetPhysicalDeviceFeatures2)get_real_proc(
-      instance, VK_NULL_HANDLE, "vkGetPhysicalDeviceFeatures2");
-  return query
-             ? query
-             : (PFN_vkGetPhysicalDeviceFeatures2)get_real_proc(
-                   instance, VK_NULL_HANDLE, "vkGetPhysicalDeviceFeatures2KHR");
+  return vkfix::native_physical_query_proc<PFN_vkGetPhysicalDeviceFeatures2>(
+      physical, "vkGetPhysicalDeviceFeatures2", "vkGetPhysicalDeviceFeatures2KHR");
 }
 
 struct PromotedFeatureQuery::State {
@@ -233,8 +206,10 @@ struct PromotedFeatureQuery::State {
   std::vector<OwnedNode> expanded;
   VkPhysicalDeviceVulkan11Features *v11 = nullptr;
   VkPhysicalDeviceVulkan12Features *v12 = nullptr;
-  State(VkPhysicalDevice physical, VkPhysicalDeviceFeatures2 *output)
-      : physical(physical), root(output), native(physical) {
+  PFN_vkGetPhysicalDeviceFeatures2 query2;
+  PFN_vkGetPhysicalDeviceFeatures legacy;
+  State(VkPhysicalDevice physical, VkPhysicalDeviceFeatures2 *output, FeatureQueryDispatch dispatch)
+      : physical(physical), root(output), native(physical,dispatch), query2(dispatch.features2), legacy(dispatch.features) {
     if (!root || native.api >= VK_API_VERSION_1_2)
       return;
     auto node = (VkBaseOutStructure *)root->pNext;
@@ -296,13 +271,8 @@ struct PromotedFeatureQuery::State {
     }
     *tail = nullptr;
     root->pNext = head;
-    if (auto query = native_features2_proc(physical)) query(physical,root);
-    else {
-      auto instance = vkfix::native_instance_for_physical(physical);
-      if (!instance) instance = get_last_instance();
-      if (auto query = (PFN_vkGetPhysicalDeviceFeatures)get_real_proc(instance,VK_NULL_HANDLE,"vkGetPhysicalDeviceFeatures"))
-        query(physical,&root->features);
-    }
+    if (query2) query2(physical, root);
+    else if (legacy) legacy(physical, &root->features);
   }
   ~State() {
     if (!root || links.empty())
@@ -329,10 +299,11 @@ struct PromotedFeatureQuery::State {
     root->pNext = links.front().first;
   }
 };
-PromotedFeatureQuery::PromotedFeatureQuery(VkPhysicalDevice physical,
-                                           VkPhysicalDeviceFeatures2 *features)
-    : state(std::make_unique<State>(physical, features)) {}
+PromotedFeatureQuery::PromotedFeatureQuery(VkPhysicalDevice physical, VkPhysicalDeviceFeatures2 *features,
+                                           FeatureQueryDispatch dispatch)
+    : state(std::make_unique<State>(physical, features, dispatch)) {}
 PromotedFeatureQuery::~PromotedFeatureQuery() = default;
+uint32_t PromotedFeatureQuery::native_api_version() const { return state->native.api; }
 void PromotedFeatureQuery::query_native() { state->query_native(); }
 
 struct PromotedDeviceFeatures::State {
@@ -341,8 +312,8 @@ struct PromotedDeviceFeatures::State {
   std::vector<OwnedNode> nodes;
   std::vector<VkBaseOutStructure *> chain;
   State(VkPhysicalDevice physical, VkDeviceCreateInfo &info,
-        std::vector<const char *> &extensions)
-      : native(physical) {
+        std::vector<const char *> &extensions, FeatureQueryDispatch dispatch)
+      : native(physical, dispatch) {
     const VkPhysicalDeviceVulkan11Features *v11 = nullptr;
     const VkPhysicalDeviceVulkan12Features *v12 = nullptr;
     std::set<const void *> seen;
@@ -433,9 +404,11 @@ struct PromotedDeviceFeatures::State {
     info.pNext = chain.empty() ? nullptr : chain.front();
   }
 };
-PromotedDeviceFeatures::PromotedDeviceFeatures(
-    VkPhysicalDevice physical, VkDeviceCreateInfo &info,
-    std::vector<const char *> &extensions)
-    : state(std::make_unique<State>(physical, info, extensions)) {}
+PromotedDeviceFeatures::PromotedDeviceFeatures(VkPhysicalDevice physical, VkDeviceCreateInfo &info,
+    std::vector<const char *> &extensions, FeatureQueryDispatch dispatch)
+    : state(std::make_unique<State>(physical, info, extensions, dispatch)) {}
+vkfix::SubgroupBroadcastSupport PromotedDeviceFeatures::broadcast_support() const {
+  return state->native.broadcast;
+}
 PromotedDeviceFeatures::~PromotedDeviceFeatures() = default;
 VkResult PromotedDeviceFeatures::result() const { return state->status; }

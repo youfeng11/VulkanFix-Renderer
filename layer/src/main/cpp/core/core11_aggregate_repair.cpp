@@ -1,9 +1,4 @@
 #include "core11_aggregate_repair.h"
-#include "promoted_features.h"
-#include "promoted_properties.h"
-#include "native_instance_state.h"
-#include "driver_loader.h"
-
 #include <cstdlib>
 #include <cstring>
 
@@ -16,21 +11,12 @@ T *find_node(void *head, VkStructureType type) {
     return nullptr;
 }
 
-uint32_t native_api(VkPhysicalDevice physical) {
-    VkInstance instance = native_instance_for_physical(physical);
-    if (instance == VK_NULL_HANDLE) instance = get_last_instance();
-    auto get = (PFN_vkGetPhysicalDeviceProperties)get_real_proc(
-        instance, VK_NULL_HANDLE, "vkGetPhysicalDeviceProperties");
-    if (!get) return 0;
-    VkPhysicalDeviceProperties props{};
-    get(physical, &props);
-    return props.apiVersion;
-}
 } // namespace
 
 void repair_vulkan11_features(VkPhysicalDevice physical,
-                              VkPhysicalDeviceFeatures2 *features) {
-    if (!features || native_api(physical) < VK_API_VERSION_1_1) return;
+                              VkPhysicalDeviceFeatures2 *features, uint32_t native_api,
+                              PFN_vkGetPhysicalDeviceFeatures2 query2) {
+    if (!features || !query2 || native_api < VK_API_VERSION_1_1) return;
     auto *v11 = find_node<VkPhysicalDeviceVulkan11Features>(
         features, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES);
     if (!v11) return;
@@ -38,8 +24,6 @@ void repair_vulkan11_features(VkPhysicalDevice physical,
         v11->multiview = !v11->multiview;
         v11->variablePointers = !v11->variablePointers;
     }
-    auto query2 = native_features2_proc(physical);
-    if (!query2) return;
 
     VkPhysicalDevice16BitStorageFeatures storage{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
@@ -76,8 +60,9 @@ void repair_vulkan11_features(VkPhysicalDevice physical,
 }
 
 void repair_vulkan11_properties(VkPhysicalDevice physical,
-                                VkPhysicalDeviceProperties2 *properties) {
-    if (!properties || native_api(physical) < VK_API_VERSION_1_1) return;
+                                VkPhysicalDeviceProperties2 *properties, uint32_t native_api,
+                              PFN_vkGetPhysicalDeviceProperties2 query2) {
+    if (!properties || !query2 || native_api < VK_API_VERSION_1_1) return;
     auto *v11 = find_node<VkPhysicalDeviceVulkan11Properties>(
         properties, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES);
     if (!v11) return;
@@ -85,8 +70,6 @@ void repair_vulkan11_properties(VkPhysicalDevice physical,
         v11->subgroupSize = 1;
         v11->maxMultiviewViewCount = 0;
     }
-    auto query2 = native_properties2_proc(physical);
-    if (!query2) return;
 
     VkPhysicalDeviceSubgroupProperties subgroup{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};

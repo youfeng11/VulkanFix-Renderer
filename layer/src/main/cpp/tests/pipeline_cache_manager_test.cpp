@@ -1,6 +1,4 @@
-#include "core/pipeline_cache_manager.h"
-#include "core/layer_manager.h"
-#include "core/driver_loader.h"
+#include "runtime/pipeline_cache_manager.h"
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -47,9 +45,50 @@ VKAPI_ATTR VkResult VKAPI_CALL create_cache(VkDevice d, const VkPipelineCacheCre
     *out = (VkPipelineCache)((uint64_t(uintptr_t(d)) << 16) | (created.fetch_add(1) + 1));
     return VK_SUCCESS;
 }
-VKAPI_ATTR void VKAPI_CALL properties(VkPhysicalDevice, VkPhysicalDeviceProperties* out) {
-    *out = {};
-    out->apiVersion = VK_API_VERSION_1_0;
+vkfix::backend::PipelineCacheDispatch dispatch_for(VkDevice d) {
+    return {d, create_cache, destroy_cache, get_data, nullptr};
+}
+VkDevice snapshot_devices[2]{};
+VkPipelineCache snapshot_caches[2]{};
+unsigned snapshot_errors = 0, snapshot_reads[2]{}, snapshot_merges[2]{}, snapshot_destroys[2]{};
+template<unsigned I>
+VkResult VKAPI_CALL snapshot_create(VkDevice d, const VkPipelineCacheCreateInfo* info,
+                                    const VkAllocationCallbacks* allocator, VkPipelineCache* out) {
+    snapshot_errors += d != snapshot_devices[I];
+    const auto result = create_cache(d, info, allocator, out);
+    snapshot_caches[I] = *out;
+    return result;
+}
+template<unsigned I>
+VkResult VKAPI_CALL snapshot_data(VkDevice d, VkPipelineCache cache, size_t* size, void* out) {
+    snapshot_errors += d != snapshot_devices[I] || cache != snapshot_caches[I];
+    ++snapshot_reads[I];
+    return get_data(d, cache, size, out);
+}
+template<unsigned I>
+void VKAPI_CALL snapshot_destroy(VkDevice d, VkPipelineCache cache, const VkAllocationCallbacks*) {
+    snapshot_errors += d != snapshot_devices[I] || cache != snapshot_caches[I];
+    ++snapshot_destroys[I];
+}
+template<unsigned I>
+VkResult VKAPI_CALL snapshot_merge(VkDevice d, VkPipelineCache dst, uint32_t count, const VkPipelineCache* src) {
+    snapshot_errors += d != snapshot_devices[I] || count != 1 ||
+        (dst != snapshot_caches[I] && src[0] != snapshot_caches[I]);
+    ++snapshot_merges[I];
+    return VK_SUCCESS;
+}
+struct SnapshotProvider { VkDevice device; unsigned index; unsigned resolutions = 0; };
+void* snapshot_resolve(void* context, VkDevice d, const char* name) {
+    auto& provider = *static_cast<SnapshotProvider*>(context);
+    ++provider.resolutions;
+    snapshot_errors += d != provider.device;
+#define ROUTE(command, function) if (!strcmp(name, command)) return reinterpret_cast<void*>(provider.index ? function<1> : function<0>)
+    ROUTE("vkCreatePipelineCache", snapshot_create);
+    ROUTE("vkDestroyPipelineCache", snapshot_destroy);
+    ROUTE("vkGetPipelineCacheData", snapshot_data);
+    ROUTE("vkMergePipelineCaches", snapshot_merge);
+#undef ROUTE
+    return nullptr;
 }
 struct WriteGate {
     std::mutex mutex;
@@ -80,28 +119,13 @@ void cleanup(const std::string& path) {
 // Keep the real cache manager with a mock driver. Avoid filling the connected
 // device's logcat ring with the churn test's thousands of lifecycle messages.
 extern "C" int __android_log_vprint(int, const char*, const char*, va_list) { return 0; }
-LayerManager& LayerManager::get() { static LayerManager manager; return manager; }
-std::shared_ptr<const DeviceDispatchTable> LayerManager::get_dispatch_table_slow(VkDevice) {
-    static auto table = [] {
-        auto value = std::make_shared<DeviceDispatchTable>();
-        value->GetPipelineCacheData = get_data;
-        value->DestroyPipelineCache = destroy_cache;
-        value->CreatePipelineCache = create_cache;
-        return value;
-    }();
-    return table;
-}
-extern "C" VkInstance get_last_instance() { return VK_NULL_HANDLE; }
-extern "C" void* get_real_proc(VkInstance, VkDevice, const char* name) {
-    return strcmp(name, "vkGetPhysicalDeviceProperties") == 0 ? (void*)properties : nullptr;
-}
-
 class PipelineCacheManagerTest {
     static std::shared_ptr<DevicePipelineCacheState> prepare(PipelineCacheManager& manager,
                                                             const std::string& path) {
         manager.m_enabled.store(true);
         auto state = std::make_shared<DevicePipelineCacheState>();
         state->device = device;
+        state->dispatch = dispatch_for(device);
         state->disk_cache = VkPipelineCache(uintptr_t(0xbeef));
         state->cache_file_path = path;
         manager.m_devices.emplace(uint64_t(uintptr_t(device)), state);
@@ -111,6 +135,42 @@ class PipelineCacheManagerTest {
     }
 public:
     static void run(const std::string& root) {
+        {
+            PipelineCacheManager manager;
+            manager.m_enabled.store(true);
+            snapshot_devices[0] = device;
+            snapshot_devices[1] = reinterpret_cast<VkDevice>(uintptr_t(0xfacade));
+            for (unsigned i = 0; i < 2; ++i) {
+                const auto path = root + "/snapshot-" + std::to_string(i);
+                setenv("VULKAN_FIX_PIPELINE_CACHE_PATH", path.c_str(), 1);
+                SnapshotProvider provider{snapshot_devices[i], i};
+                auto dispatch = vkfix::backend::load_pipeline_cache_dispatch(provider.device, snapshot_resolve, &provider);
+                check(provider.resolutions == 4, "resolve native cache functions only during initialization");
+                manager.init_for_device(dispatch, {});
+                // Both inputs go away before any flush, merge or destruction.
+                dispatch = {};
+            }
+            unsetenv("VULKAN_FIX_PIPELINE_CACHE_PATH");
+            for (unsigned i = 0; i < 2; ++i) {
+                check(manager.get_disk_cache(snapshot_devices[i]) == snapshot_caches[i] && snapshot_caches[i],
+                      "cache state owns its initialization snapshot");
+                const auto app = VkPipelineCache(uintptr_t(0xcafe));
+                manager.on_post_create_app_pipeline_cache(snapshot_devices[i], app);
+                manager.on_pre_destroy_app_pipeline_cache(snapshot_devices[i], app);
+                check(manager.sync_device_cache_to_disk(snapshot_devices[i]) && snapshot_reads[i] == 2 && snapshot_merges[i] == 2,
+                      "merge and persist use the owning device's backend after provider retirement");
+                manager.on_destroy_device(snapshot_devices[i]);
+                cleanup(root + "/snapshot-" + std::to_string(i));
+            }
+            check(snapshot_errors == 0 && snapshot_destroys[0] == 1 && snapshot_destroys[1] == 1,
+                  "independent backend snapshots destroy each native cache exactly once");
+            auto missing_destroy = dispatch_for(device);
+            missing_destroy.destroy = nullptr;
+            const auto before = created.load();
+            manager.init_for_device(missing_destroy, {});
+            check(created.load() == before && !manager.get_state(device),
+                  "missing destruction route never allocates or publishes a persistent cache");
+        }
         {
             PipelineCacheManager manager;
             const auto path = root + "/debounce";
@@ -296,10 +356,9 @@ public:
                 manager.m_cache_writer = [](const std::string&, const void*, size_t) { return true; };
                 const auto path = root + "/devices";
                 setenv("VULKAN_FIX_PIPELINE_CACHE_PATH", path.c_str(), 1);
-                const auto physical = reinterpret_cast<VkPhysicalDevice>(uintptr_t(0x123));
                 const VkDevice devices[]{device, reinterpret_cast<VkDevice>(uintptr_t(0xfacade))};
                 const auto creates_before = created.load(), destroys_before = destroyed.load();
-                for (auto d : devices) manager.init_for_device(physical, d);
+                for (auto d : devices) manager.init_for_device(dispatch_for(d), {});
                 check(manager.get_disk_cache(devices[0]) != VK_NULL_HANDLE &&
                           manager.get_disk_cache(devices[1]) != VK_NULL_HANDLE,
                       "initialize two independent persistent native caches");
@@ -333,7 +392,7 @@ public:
                         cv.wait(lock, [&] { return ready; });
                     }
                     manager.on_destroy_device(retiring);
-                    manager.init_for_device(physical, retiring);
+                    manager.init_for_device(dispatch_for(retiring), {});
                     {
                         std::unique_lock<std::mutex> lock(mutex);
                         cv.wait(lock, [&] { return finished; });

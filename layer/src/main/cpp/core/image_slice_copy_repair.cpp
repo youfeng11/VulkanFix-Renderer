@@ -47,7 +47,7 @@ void ImageSliceCopyRepair::remember_image(VkDevice device, VkImage image, ImageK
         }
         const NativeDriverProbes probes(instance, physical, gipa);
         const auto measurement = probes.measure(DriverProbe::CrossFormatImageSlices);
-        if (measurement.verdict != DriverProbeVerdict::RepairConfirmed) return;
+        if (!use_measured_repair(measurement,nullptr)) return;
         auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
             gipa(instance, "vkGetPhysicalDeviceQueueFamilyProperties"));
         if (!query) return;

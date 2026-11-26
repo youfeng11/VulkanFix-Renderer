@@ -1,7 +1,9 @@
 #include "driver_trust.h"
 #include "driver_probe_process.h"
 #include "driver_trust_shaders.h"
+#include "driver_probe_cache.h"
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -69,6 +71,7 @@ NativeDriverProbes::NativeDriverProbes(VkInstance instance, VkPhysicalDevice phy
     identity_ = driver_identity(properties_, nativeprobe::revision);
     identity_.physical_cookie = reinterpret_cast<uintptr_t>(physical_);
     identity_.provider_cookie = reinterpret_cast<uintptr_t>(gipa_);
+    provider_ = driver_probe_provider_identity(gipa_);
     valid_ = true;
 }
 
@@ -76,11 +79,30 @@ std::string NativeDriverProbes::worker_identity() const {
     return valid_ ? driver_probe_identity(properties_, nativeprobe::revision) : std::string{};
 }
 
-DriverProbeAssessment NativeDriverProbes::measure(DriverProbe probe) const {
+DriverProbeAssessment NativeDriverProbes::measure(DriverProbe probe, bool refresh) const {
     static std::array<DriverTrustCache, static_cast<size_t>(DriverProbe::Count)> caches;
     const auto index = static_cast<size_t>(probe);
     if (!valid_ || index >= caches.size()) return {};
-    return caches[index].get(identity_, [this, probe]() -> DriverProbeAssessment {
+    return caches[index].get(identity_, [this, probe, refresh]() -> DriverProbeAssessment {
+        const auto* configured = std::getenv("VULKAN_FIX_DRIVER_PROBE_CACHE_DIR");
+        std::string directory, key;
+        try {
+            directory = configured && !std::getenv("VKFIX_PROBE_CHILD") ? configured : "";
+            key = driver_probe_cache_key(identity_,probe,provider_);
+            if (!refresh) if (auto saved = read_driver_probe_cache(directory,key)) return *saved;
+        } catch (const std::exception&) { directory.clear(); key.clear(); }
+        auto result = measure_uncached(probe);
+        try { write_driver_probe_cache(directory,key,result); } catch (const std::exception&) {}
+        return result;
+    },refresh);
+}
+std::optional<DriverProbeAssessment> NativeDriverProbes::cached(DriverProbe probe) const {
+    if (!valid_ || probe >= DriverProbe::Count || std::getenv("VKFIX_PROBE_CHILD")) return {};
+    const auto* directory = std::getenv("VULKAN_FIX_DRIVER_PROBE_CACHE_DIR");
+    try { return directory ? read_driver_probe_cache(directory,driver_probe_cache_key(identity_,probe,provider_)) : std::nullopt; }
+    catch (const std::exception&) { return {}; }
+}
+DriverProbeAssessment NativeDriverProbes::measure_uncached(DriverProbe probe) const {
         switch (probe) {
         case DriverProbe::SamplerAliases:
             return isolated_driver_assessment("sampler", properties_, nativeprobe::revision);
@@ -142,6 +164,5 @@ DriverProbeAssessment NativeDriverProbes::measure(DriverProbe probe) const {
             return {};
         }
         return {};
-    });
 }
 } // namespace vkfix

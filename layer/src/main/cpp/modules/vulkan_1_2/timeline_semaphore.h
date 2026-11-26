@@ -16,7 +16,6 @@ class TimelineSemaphoreModule : public ExtensionModuleBase {
     TimelineSemaphoreModule();
     ~TimelineSemaphoreModule() override = default;
 
-    bool is_phys_device_native(VkPhysicalDevice physDev) override;
     bool is_device_native(VkDevice device) override;
 
     void on_pre_get_properties2(VkPhysicalDevice physicalDevice,

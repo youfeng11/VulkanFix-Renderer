@@ -1,6 +1,5 @@
 #pragma once
 
-#include "driver_loader.h"
 #include "vk_common.h"
 
 namespace vkfix {
@@ -14,10 +13,8 @@ inline bool same_memory_requirements(const VkMemoryRequirements &a,
 }
 
 inline void repair_buffer_memory_requirements(VkDevice device, VkBuffer buffer,
-                                              VkMemoryRequirements2 *output) {
+                                              VkMemoryRequirements2 *output, PFN_vkGetBufferMemoryRequirements legacy) {
     if (!output) return;
-    auto legacy = reinterpret_cast<PFN_vkGetBufferMemoryRequirements>(
-        get_real_proc(get_last_instance(), device, "vkGetBufferMemoryRequirements"));
     if (!legacy) return;
     VkMemoryRequirements reference{};
     legacy(device, buffer, &reference);
@@ -32,10 +29,8 @@ inline void repair_buffer_memory_requirements(VkDevice device, VkBuffer buffer,
 }
 
 inline void repair_image_memory_requirements(VkDevice device, VkImage image,
-                                             VkMemoryRequirements2 *output) {
+                                             VkMemoryRequirements2 *output, PFN_vkGetImageMemoryRequirements legacy) {
     if (!output) return;
-    auto legacy = reinterpret_cast<PFN_vkGetImageMemoryRequirements>(
-        get_real_proc(get_last_instance(), device, "vkGetImageMemoryRequirements"));
     if (!legacy) return;
     VkMemoryRequirements reference{};
     legacy(device, image, &reference);

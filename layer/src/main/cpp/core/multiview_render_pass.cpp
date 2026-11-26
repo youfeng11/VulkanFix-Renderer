@@ -184,8 +184,33 @@ VkImageLayout MultiviewPassPlan::previous_layout(uint32_t attachment, uint32_t s
 VkImageLayout MultiviewPassPlan::attachment_layout(uint32_t attachment, uint32_t subpass) const {
     return layout(subpasses.at(subpass), attachment);
 }
+MultiviewPassPlan::InitialScope MultiviewPassPlan::initial_alias_scope(uint32_t attachment, uint32_t first) const {
+    const bool aliases = attachments.at(attachment).flags & VK_ATTACHMENT_DESCRIPTION_MAY_ALIAS_BIT;
+    auto relevant = [&](uint32_t subpass) {
+        if (subpass >= subpasses.size()) return false;
+        if (used(subpasses[subpass],attachment)) return true;
+        if (aliases) for (uint32_t a = 0; a < attachments.size(); ++a)
+            if ((attachments[a].flags & VK_ATTACHMENT_DESCRIPTION_MAY_ALIAS_BIT) && used(subpasses[subpass],a)) return true;
+        return false;
+    };
+    InitialScope result; bool external_first = false;
+    for (const auto& dependency : dependencies) {
+        const auto& d = dependency.info;
+        if (d.srcSubpass == d.dstSubpass) continue; // Self dependencies only authorize barriers.
+        const bool incoming = d.dstSubpass == first && relevant(first);
+        const bool external = d.srcSubpass == VK_SUBPASS_EXTERNAL && relevant(d.dstSubpass);
+        if (!incoming && !external) continue;
+        // ALL_COMMANDS in a subpass dependency denotes ALL_GRAPHICS. Do not
+        // accidentally add unrelated transfer/compute work to its scope.
+        result.stages |= dependency_stages(d.srcStageMask); result.access |= d.srcAccessMask;
+        external_first |= d.srcSubpass == VK_SUBPASS_EXTERNAL && d.dstSubpass == first;
+    }
+    if (!external_first || !result.stages) result.stages |= VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    return result;
+}
 MultiviewPassPlan::Chunk MultiviewPassPlan::chunk(uint32_t subpass, uint32_t view, bool first, bool last,
-    const std::vector<uint32_t>& manual_layouts, const std::vector<uint32_t>& general_attachments) const {
+    const std::vector<uint32_t>& manual_layouts, const std::vector<uint32_t>& general_attachments,
+    const std::vector<uint32_t>& linear_attachments) const {
     if (!core_only) throw std::invalid_argument("extended multiview semantics require an additional lowering");
     const auto& src = subpasses.at(subpass);
     if (view >= 32 || !(replay_mask(subpass) & (uint32_t(1) << view))) throw std::invalid_argument("inactive replay view");
@@ -206,7 +231,8 @@ MultiviewPassPlan::Chunk MultiviewPassPlan::chunk(uint32_t subpass, uint32_t vie
         // 1.1. Its transitions are emitted once around all views, not per slice.
         if (std::find(manual_layouts.begin(), manual_layouts.end(), attachment) != manual_layouts.end())
             desc.initialLayout = desc.finalLayout = layout(src, attachment);
-        if (std::find(general_attachments.begin(),general_attachments.end(),attachment) != general_attachments.end())
+        if (std::find(general_attachments.begin(),general_attachments.end(),attachment) != general_attachments.end() ||
+            std::find(linear_attachments.begin(),linear_attachments.end(),attachment) != linear_attachments.end())
             desc.initialLayout = desc.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
         if (!(first && starts) || resolve_only) {
             desc.loadOp = resolve_only ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -218,7 +244,13 @@ MultiviewPassPlan::Chunk MultiviewPassPlan::chunk(uint32_t subpass, uint32_t vie
     });
     auto refs = [&](const std::vector<VkAttachmentReference>& source) {
         auto mapped = source;
-        for (auto& ref : mapped) if (ref.attachment != VK_ATTACHMENT_UNUSED) ref.attachment = indices.at(ref.attachment);
+        for (auto& ref : mapped) if (ref.attachment != VK_ATTACHMENT_UNUSED) {
+            // Host-accessible aliases must stay GENERAL during attachment
+            // accesses too, not only at the physical pass boundaries.
+            if (std::find(linear_attachments.begin(),linear_attachments.end(),ref.attachment) != linear_attachments.end())
+                ref.layout = VK_IMAGE_LAYOUT_GENERAL;
+            ref.attachment = indices.at(ref.attachment);
+        }
         return mapped;
     };
     result.inputs = refs(src.inputs); result.colors = refs(src.colors);
@@ -343,15 +375,15 @@ VkResult MultiviewPassResources::create_base(const VkAllocationCallbacks* alloca
 }
 VkResult MultiviewPassResources::native_pass(uint32_t subpass, uint32_t view, bool first, bool last,
                                            bool native_input_aspects, VkRenderPass& result, const std::vector<uint32_t>& manual_layouts,
-                                           const std::vector<uint32_t>& general_attachments) {
+                                           const std::vector<uint32_t>& general_attachments, const std::vector<uint32_t>& linear_attachments) {
     result = VK_NULL_HANDLE;
     std::lock_guard<std::mutex> lock(mutex_);
     if (!device_ || !create_ || !destroy_ || !plan_->core_only) return VK_ERROR_FEATURE_NOT_PRESENT;
     try {
-        const auto key = std::make_tuple(subpass, view, first, last, native_input_aspects, manual_layouts,general_attachments);
+        const auto key = std::make_tuple(subpass, view, first, last, native_input_aspects, manual_layouts,general_attachments,linear_attachments);
         const auto cached = native_.find(key);
         if (cached != native_.end()) { result = cached->second; return VK_SUCCESS; }
-        auto chunk = plan_->chunk(subpass, view, first, last, manual_layouts,general_attachments);
+        auto chunk = plan_->chunk(subpass, view, first, last, manual_layouts,general_attachments,linear_attachments);
         if (!native_device_group_) for (auto& dependency : chunk.dependencies)
             dependency.dependencyFlags &= ~VK_DEPENDENCY_DEVICE_GROUP_BIT;
         if (LayoutCompat::get().is_emulated(device_)) sanitize(chunk);

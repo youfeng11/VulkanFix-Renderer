@@ -40,54 +40,48 @@ def generate(root):
         params = [p for p in command.findall("param") if for_vulkan(p)]
         signature = ", ".join(" ".join("".join(p.itertext()).split()) for p in params)
         args = ", ".join(p.findtext("name") for p in params)
-        dispatch_type, dispatch_name = params[0].findtext("type"), params[0].findtext("name")
         lines.append(f"VK_LAYER_EXPORT {result} VKAPI_CALL {name}({signature}) {{")
-        if name == "vkCmdSetViewport":
-            lines.append("    LayerManager::get().dispatch_cmd_set_viewport(commandBuffer, firstViewport, viewportCount, pViewports);")
-            lines.extend(["}", ""])
-            continue
-        if dispatch_type == "VkDevice":
-            device = dispatch_name
-        elif dispatch_type == "VkCommandBuffer":
-            lines.append(f"    auto device = LayerManager::get().get_device_for_cmd({dispatch_name});")
-            device = "device"
-        elif dispatch_type == "VkPhysicalDevice":
-            device = "VK_NULL_HANDLE"
-        else:
-            raise RuntimeError(f"Unsupported dispatch type: {name} {dispatch_type}")
-        lines.append(f'    auto fn = (PFN_{name})get_real_proc(get_last_instance(), {device}, "{name}");')
-        if dispatch_type == "VkCommandBuffer":
-            replay_args = args.replace(dispatch_name, "target")
-            lines.append(f"    if (vkfix::MultiviewCommands::get().capture({dispatch_name}, true, [=] {{")
-            if name == "vkCmdSetBlendConstants":
-                lines.append("        std::array<float, 4> owned; std::memcpy(owned.data(), blendConstants, sizeof(owned));")
-                replay_args = replay_args.replace("blendConstants", "owned.data()")
-            elif name == "vkCmdSetScissor":
-                lines.append("        std::vector<VkRect2D> owned; if (scissorCount) owned.assign(pScissors, pScissors + scissorCount);")
-                replay_args = replay_args.replace("pScissors", "owned.data()")
-            lines.extend(["        return [=](VkCommandBuffer target, uint32_t) {",
-                          "            if (!fn) return VK_ERROR_INITIALIZATION_FAILED;",
-                          "            TBDRBarrierOptimizer::get().on_cmd_action(target);"])
-            if name == "vkCmdSetScissor":
-                lines.extend([f"            fn({replay_args});",
-                              "            vkfix::DiscardStateRepair::get().scissor(device, target, firstScissor, scissorCount, owned.data());",
-                              "            return VK_SUCCESS;"])
-            else:
-                lines.append(f"            fn({replay_args}); return VK_SUCCESS;")
-            lines.extend(["        };", "    })) return;",
-                          f"    TBDRBarrierOptimizer::get().on_cmd_action({dispatch_name});"])
-        if result == "void":
-            if name == "vkCmdSetScissor":
-                lines.extend(["    if (fn) {",
-                              f"        fn({args});",
-                              "        vkfix::DiscardStateRepair::get().scissor(device, commandBuffer, firstScissor, scissorCount, pScissors);",
-                              "    }"])
-            else:
-                lines.append(f"    if (fn) fn({args});")
-        elif result == "VkResult":
-            lines.append(f"    return fn ? fn({args}) : VK_ERROR_INITIALIZATION_FAILED;")
-        else:
-            raise RuntimeError(f"Unsupported result: {name} {result}")
+        resource_routes = {
+            "vkCmdSetViewport": "dispatch_cmd_set_viewport",
+            "vkCmdSetScissor": "dispatch_cmd_set_scissor",
+            "vkGetRenderAreaGranularity": "dispatch_get_render_area_granularity",
+            "vkGetPhysicalDeviceSparseImageFormatProperties": "dispatch_sparse_format",
+            "vkCmdSetBlendConstants": "dispatch_state_blend_constants",
+            "vkCmdSetDepthBias": "dispatch_state_depth_bias",
+            "vkCmdSetDepthBounds": "dispatch_state_depth_bounds",
+            "vkCmdSetLineWidth": "dispatch_state_line_width",
+            "vkCmdSetStencilCompareMask": "dispatch_state_stencil_compare_mask",
+            "vkCmdSetStencilReference": "dispatch_state_stencil_reference",
+            "vkCmdSetStencilWriteMask": "dispatch_state_stencil_write_mask",
+            "vkCreateBufferView": "dispatch_create_buffer_view",
+            "vkDestroyBufferView": "dispatch_destroy_buffer_view",
+            "vkFlushMappedMemoryRanges": "dispatch_flush_mapped_memory",
+            "vkInvalidateMappedMemoryRanges": "dispatch_invalidate_mapped_memory",
+            "vkGetDeviceMemoryCommitment": "dispatch_memory_commitment",
+            "vkGetImageSubresourceLayout": "dispatch_image_subresource_layout",
+            "vkGetImageSparseMemoryRequirements": "dispatch_image_sparse_requirements",
+            "vkBindBufferMemory": "dispatch_bind_buffer_memory",
+            "vkBindImageMemory": "dispatch_bind_image_memory",
+            "vkGetBufferMemoryRequirements": "dispatch_get_buffer_memory_requirements",
+            "vkGetImageMemoryRequirements": "dispatch_get_image_memory_requirements",
+            "vkCreateFence": "dispatch_create_fence",
+            "vkDestroyFence": "dispatch_destroy_fence",
+            "vkResetFences": "dispatch_reset_fences",
+            "vkCreateEvent": "dispatch_create_event",
+            "vkDestroyEvent": "dispatch_destroy_event",
+            "vkGetEventStatus": "dispatch_event_status",
+            "vkSetEvent": "dispatch_set_event",
+            "vkResetEvent": "dispatch_reset_event",
+            "vkCreateQueryPool": "dispatch_create_query_pool",
+            "vkDestroyQueryPool": "dispatch_destroy_query_pool",
+            "vkGetQueryPoolResults": "dispatch_query_results",
+        }
+        if name not in resource_routes:
+            raise RuntimeError(f"Missing runtime route for base export: {name}")
+        if result not in ("void", "VkResult"):
+            raise RuntimeError(f"Unsupported base export result: {name} {result}")
+        prefix = "return " if result == "VkResult" else ""
+        lines.append(f"    {prefix}LayerManager::get().{resource_routes[name]}({args});")
         lines.extend(["}", ""])
     return "\n".join(lines)
 

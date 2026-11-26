@@ -6,14 +6,8 @@
 #include <thread>
 
 struct CommandPoolTestAccess {
-    static size_t retained(LayerManager& manager) {
-        std::shared_lock<std::shared_mutex> lock(manager.m_cmd_device_rw_mutex);
-        return manager.m_cmd_devices.size();
-    }
-    static bool pools_empty(LayerManager& manager) {
-        std::shared_lock<std::shared_mutex> lock(manager.m_cmd_device_rw_mutex);
-        return manager.m_pool_commands.empty();
-    }
+    static size_t retained(LayerManager& manager) { return manager.m_execution.counts().commands; }
+    static bool pools_empty(LayerManager& manager) { return !manager.m_execution.counts().pools; }
 };
 
 struct DivisorCommandTestAccess {

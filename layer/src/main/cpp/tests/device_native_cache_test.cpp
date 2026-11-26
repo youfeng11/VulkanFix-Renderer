@@ -12,6 +12,30 @@ public:
     Probe() : ExtensionModuleBase("test") {}
     bool is_phys_device_native(VkPhysicalDevice p) override { return uintptr_t(p) == 1; }
 };
+class PhysicalProbe : public ExtensionModuleBase {
+public:
+    PhysicalProbe(const char* name, bool native) : ExtensionModuleBase(name), native(native) {}
+    bool native;
+    unsigned queries = 0;
+    bool query_native_support(VkPhysicalDevice) override { ++queries; return native; }
+};
+constexpr const char* promoted_name = "VK_TEST_promoted";
+VkPhysicalDevice measured_physical{};
+VkInstance measured_instance{};
+bool provider_matches = true, advertise = false;
+unsigned reads = 0, property_reads = 0;
+void VKAPI_CALL properties(VkPhysicalDevice physical, VkPhysicalDeviceProperties* out) {
+    provider_matches &= physical == measured_physical;
+    ++property_reads;
+    out->apiVersion = VK_API_VERSION_1_2;
+}
+VkResult VKAPI_CALL enumerate(VkPhysicalDevice physical, const char*, uint32_t* count, VkExtensionProperties* values) {
+    provider_matches &= physical == measured_physical;
+    if (!values) { *count = advertise ? 1 : 0; return VK_SUCCESS; }
+    if (++reads == 1) return VK_INCOMPLETE;
+    std::strcpy(values->extensionName, promoted_name);
+    return VK_SUCCESS;
+}
 unsigned failures;
 void check(bool ok, const char* message) {
     printf("%s: %s\n", ok ? "PASS" : "FAIL", message);
@@ -19,9 +43,65 @@ void check(bool ok, const char* message) {
 }
 }
 extern "C" VkInstance get_last_instance() { return VK_NULL_HANDLE; }
-extern "C" void* get_real_proc(VkInstance, VkDevice, const char*) { return nullptr; }
+extern "C" void* get_real_proc(VkInstance instance, VkDevice, const char* name) {
+    provider_matches &= instance == measured_instance;
+    if (!std::strcmp(name,"vkGetPhysicalDeviceProperties")) return (void*)properties;
+    if (!std::strcmp(name,"vkEnumerateDeviceExtensionProperties")) return (void*)enumerate;
+    return nullptr;
+}
 
 int main() {
+    {
+        auto& instances = vkfix::state::InstanceState::get();
+        const auto instance = reinterpret_cast<VkInstance>(uintptr_t(0x200));
+        const auto physical = reinterpret_cast<VkPhysicalDevice>(uintptr_t(0x201));
+        auto publish = [&] {
+            instances.remember(instance, VK_API_VERSION_1_1, VK_API_VERSION_1_1, {});
+            instances.remember_physicals(instance, 1, &physical);
+        };
+        PhysicalProbe first("first", true), second("second", false);
+        publish();
+        check(first.is_phys_device_native(physical) && !second.is_phys_device_native(physical),
+              "two extensions on one physical device retain independent support decisions");
+        first.native = false; second.native = true;
+        instances.remember_physicals(instance, 1, &physical);
+        check(first.is_phys_device_native(physical) && !second.is_phys_device_native(physical) &&
+              first.queries == 1 && second.queries == 1,
+              "re-enumeration preserves both positive and negative capability measurements");
+        auto retired = instances.physical_state(physical);
+        instances.forget(instance);
+        publish();
+        retired->remember_native_extension("late", false);
+        PhysicalProbe late("late", true);
+        check(!first.is_phys_device_native(physical) && second.is_phys_device_native(physical) &&
+              late.is_phys_device_native(physical) && first.queries == 2 && second.queries == 2 && late.queries == 1,
+              "reused handles get new measurements and ignore late writes to retired state");
+        instances.forget(instance);
+    }
+    {
+        ExtensionModuleBase module(promoted_name, 1, VK_API_VERSION_1_1);
+        auto& instances = vkfix::state::InstanceState::get();
+        measured_instance = reinterpret_cast<VkInstance>(uintptr_t(0x210));
+        measured_physical = reinterpret_cast<VkPhysicalDevice>(uintptr_t(0x211));
+        auto publish = [&](uint32_t target) {
+            instances.remember(measured_instance, target, VK_API_VERSION_1_2, {});
+            instances.remember_physicals(measured_instance, 1, &measured_physical);
+        };
+        publish(VK_API_VERSION_1_0);
+        check(!module.is_phys_device_native(measured_physical) && !property_reads,
+              "a 1.2 driver cannot authorize a promoted feature for a 1.0 target without its extension");
+        instances.forget(measured_instance);
+        publish(VK_API_VERSION_1_0);
+        advertise = true;
+        check(module.is_phys_device_native(measured_physical) && reads == 2 && !property_reads,
+              "an older target finds its advertised extension after incomplete enumeration");
+        instances.forget(measured_instance);
+        publish(VK_API_VERSION_1_1);
+        advertise = false;
+        check(module.is_phys_device_native(measured_physical) && property_reads == 1 && provider_matches,
+              "an eligible target can use native core promotion without the extension name");
+        instances.forget(measured_instance);
+    }
     Probe probe;
     const auto a = reinterpret_cast<VkDevice>(uintptr_t(0x123));
     const auto b = reinterpret_cast<VkDevice>(uintptr_t(0x456));

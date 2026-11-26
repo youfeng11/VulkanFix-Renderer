@@ -136,7 +136,8 @@ def generate():
                                            ("VkCommandBufferInheritanceInfo", 512),
                                            ("VkPipelineTessellationStateCreateInfo", 1024),
                                            ("VkRenderPassCreateInfo", 2048),
-                                           ("VkImageViewCreateInfo", 4096)) if parent in parents)
+                                           ("VkImageViewCreateInfo", 4096),
+                                           ("VkComputePipelineCreateInfo", 8192)) if parent in parents)
         if not mask or node.get("alias") or name not in owners:
             continue
         if node.get("api") and "vulkan" not in node.get("api").split(","):

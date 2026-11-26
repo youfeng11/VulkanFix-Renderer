@@ -8,11 +8,6 @@ DriverProbeAssessment assess_driver_probe(bool before, bool subject, bool after)
     if (subject) return {DriverProbeVerdict::Healthy, "native subject and equivalent controls produced expected values"};
     return {DriverProbeVerdict::RepairConfirmed, "native subject mismatched; equivalent repaired control passed before and after"};
 }
-bool use_measured_repair(const DriverProbeAssessment &assessment, const char *value) {
-    if (value && !std::strcmp(value,"0")) return false;
-    if (value && !std::strcmp(value,"1")) return true;
-    return assessment.verdict == DriverProbeVerdict::RepairConfirmed;
-}
 const char *driver_probe_verdict_name(DriverProbeVerdict verdict) {
     switch (verdict) {
     case DriverProbeVerdict::Healthy: return "healthy";
@@ -20,11 +15,6 @@ const char *driver_probe_verdict_name(DriverProbeVerdict verdict) {
     case DriverProbeVerdict::DefectObserved: return "defect-observed";
     default: return "inconclusive";
     }
-}
-bool use_bounded_tiler_guard(const DriverProbeAssessment &assessment,const char *value) {
-    if (value && !std::strcmp(value,"0")) return false;
-    if (value && !std::strcmp(value,"1")) return true;
-    return assessment.verdict!=DriverProbeVerdict::Healthy;
 }
 bool DriverIdentity::operator==(const DriverIdentity &other) const {
     return vendor==other.vendor && device==other.device && driver==other.driver && api==other.api &&
@@ -46,12 +36,15 @@ size_t DriverIdentityHash::operator()(const DriverIdentity &id) const {
     for (auto byte:id.pipeline_uuid) append(byte);
     return hash;
 }
-DriverProbeAssessment DriverTrustCache::get(const DriverIdentity &id, const std::function<DriverProbeAssessment()> &probe) {
+DriverProbeAssessment DriverTrustCache::get(const DriverIdentity &id, const std::function<DriverProbeAssessment()> &probe, bool refresh) {
     std::shared_future<DriverProbeAssessment> future;
     std::shared_ptr<std::promise<DriverProbeAssessment>> promise;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it=entries_.find(id);
+        if (refresh && it != entries_.end() && it->second.future.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            entries_.erase(it); it = entries_.end();
+        }
         if (it!=entries_.end()) {
             future=it->second.future;
             if (it->second.owner==std::this_thread::get_id() &&

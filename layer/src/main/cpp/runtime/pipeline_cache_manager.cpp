@@ -1,6 +1,4 @@
 #include "pipeline_cache_manager.h"
-#include "layer_manager.h"
-#include "driver_loader.h"
 #include <sys/stat.h>
 #include <unistd.h>
 #include <chrono>
@@ -135,7 +133,6 @@ void PipelineCacheManager::flusher_thread_loop() {
 }
 
 std::string PipelineCacheManager::resolve_cache_path(
-    VkPhysicalDevice physDev,
     uint32_t vendorId,
     uint32_t deviceId,
     const uint8_t* uuid
@@ -293,29 +290,17 @@ bool PipelineCacheManager::write_cache_data_to_file(const std::string& path, con
     return true;
 }
 
-void PipelineCacheManager::init_for_device(VkPhysicalDevice physicalDevice, VkDevice device) {
+void PipelineCacheManager::init_for_device(const vkfix::backend::PipelineCacheDispatch& dispatch,
+                                           const VkPhysicalDeviceProperties& props) {
+    const auto device = dispatch.device;
     if (!m_enabled.load(std::memory_order_relaxed) || device == VK_NULL_HANDLE) return;
+    // A cache must always have a matching destruction route before publication.
+    if (!dispatch.create || !dispatch.destroy) return;
 
-    VkInstance inst = get_last_instance();
-    PFN_vkGetPhysicalDeviceProperties real_props =
-        (PFN_vkGetPhysicalDeviceProperties) get_real_proc(inst, VK_NULL_HANDLE, "vkGetPhysicalDeviceProperties");
-    if (!real_props) return;
-
-    VkPhysicalDeviceProperties props{};
-    real_props(physicalDevice, &props);
-
-    std::string path = resolve_cache_path(physicalDevice, props.vendorID, props.deviceID, props.pipelineCacheUUID);
-
+    std::string path = resolve_cache_path(props.vendorID, props.deviceID, props.pipelineCacheUUID);
     std::vector<uint8_t> initialData;
     bool has_initial_data = load_initial_cache_data(path, props.vendorID, props.deviceID, props.pipelineCacheUUID, initialData);
-
-    const auto& dt = LayerManager::get().get_dispatch_table(device);
-    PFN_vkCreatePipelineCache real_create_cache = dt.CreatePipelineCache ? dt.CreatePipelineCache :
-        (PFN_vkCreatePipelineCache) get_real_proc(inst, device, "vkCreatePipelineCache");
-    if (!real_create_cache) {
-        LOGE("PipelineCacheManager: vkCreatePipelineCache function pointer not found!");
-        return;
-    }
+    const auto real_create_cache = dispatch.create;
 
     VkPipelineCacheCreateInfo createInfo{ VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
     if (has_initial_data && !initialData.empty()) {
@@ -337,6 +322,7 @@ void PipelineCacheManager::init_for_device(VkPhysicalDevice physicalDevice, VkDe
     if (res == VK_SUCCESS && diskCache != VK_NULL_HANDLE) {
         auto state = std::make_shared<DevicePipelineCacheState>();
         state->device = device;
+        state->dispatch = dispatch;
         state->disk_cache = diskCache;
         state->cache_file_path = path;
         state->is_valid = true;
@@ -362,7 +348,7 @@ void PipelineCacheManager::on_destroy_device(VkDevice device) {
     std::shared_ptr<DevicePipelineCacheState> state = get_state(device);
     if (!state) return;
 
-    // Final flush while the device and its dispatch table are still valid.
+    // Final flush while the native device is still valid.
     sync_device_cache_to_disk(device, true);
 
     // Remove it from the lookup table first: no new pipeline creation may
@@ -375,9 +361,7 @@ void PipelineCacheManager::on_destroy_device(VkDevice device) {
         }
     }
 
-    const auto& dt = LayerManager::get().get_dispatch_table(device);
-    PFN_vkDestroyPipelineCache real_destroy_cache = dt.DestroyPipelineCache ? dt.DestroyPipelineCache :
-        (PFN_vkDestroyPipelineCache) get_real_proc(get_last_instance(), device, "vkDestroyPipelineCache");
+    const auto real_destroy_cache = state->dispatch.destroy;
 
     // Wait for in-flight pipeline creation / flush, then retire the handle. The
     // shared_ptr keeps `state` alive for any flusher that already grabbed it.
@@ -501,9 +485,7 @@ bool PipelineCacheManager::sync_device_cache_to_disk(VkDevice device, bool force
         VkPipelineCache disk_cache = state->disk_cache;
         if (disk_cache == VK_NULL_HANDLE) return false;
 
-        const auto& dt = LayerManager::get().get_dispatch_table(device);
-        PFN_vkGetPipelineCacheData real_get_data = dt.GetPipelineCacheData ? dt.GetPipelineCacheData :
-            (PFN_vkGetPipelineCacheData) get_real_proc(get_last_instance(), device, "vkGetPipelineCacheData");
+        const auto real_get_data = state->dispatch.data;
         if (!real_get_data) return false;
 
         size_t dataSize = 0;
@@ -543,9 +525,7 @@ void PipelineCacheManager::on_post_create_app_pipeline_cache(VkDevice device, Vk
     auto state = get_state(device);
     if (!state) return;
 
-    const auto& dt = LayerManager::get().get_dispatch_table(device);
-    PFN_vkMergePipelineCaches real_merge = dt.MergePipelineCaches ? dt.MergePipelineCaches :
-        (PFN_vkMergePipelineCaches) get_real_proc(get_last_instance(), device, "vkMergePipelineCaches");
+    const auto real_merge = state->dispatch.merge;
 
     std::unique_lock<std::shared_mutex> useLock(state->cache_use_mutex);
     if (!state->alive.load(std::memory_order_acquire)) return;
@@ -565,9 +545,7 @@ void PipelineCacheManager::on_pre_destroy_app_pipeline_cache(VkDevice device, Vk
     auto state = get_state(device);
     if (!state) return;
 
-    const auto& dt = LayerManager::get().get_dispatch_table(device);
-    PFN_vkMergePipelineCaches real_merge = dt.MergePipelineCaches ? dt.MergePipelineCaches :
-        (PFN_vkMergePipelineCaches) get_real_proc(get_last_instance(), device, "vkMergePipelineCaches");
+    const auto real_merge = state->dispatch.merge;
 
     bool merged = false;
     {
