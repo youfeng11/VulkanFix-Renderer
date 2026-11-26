@@ -18,6 +18,7 @@ struct PostWindow;
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <chrono>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -801,6 +802,7 @@ void multiview_render_pass_smoke(Probe &p, VkPhysicalDevice physical, uint32_t f
     image_ci.samples = VK_SAMPLE_COUNT_1_BIT;
     image_ci.tiling = VK_IMAGE_TILING_OPTIMAL;
     image_ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    image_ci.flags = VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
     image_ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkImage image = VK_NULL_HANDLE;
     require(p.dev<PFN_vkCreateImage>("vkCreateImage")(p.device, &image_ci, nullptr, &image),
@@ -822,6 +824,9 @@ void multiview_render_pass_smoke(Probe &p, VkPhysicalDevice physical, uint32_t f
     view_ci.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
     view_ci.format = VK_FORMAT_R8G8B8A8_UNORM;
     view_ci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, view_count};
+    VkImageViewUsageCreateInfo view_usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
+    view_usage.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    view_ci.pNext = &view_usage;
     VkImageView image_view = VK_NULL_HANDLE;
     require(p.dev<PFN_vkCreateImageView>("vkCreateImageView")(
                 p.device, &view_ci, nullptr, &image_view), "create multiview image view");
@@ -1477,7 +1482,8 @@ void device_queue2_smoke(Probe &p, uint32_t family) {
 #include "driver_post_draw.inc"
 #include "driver_post_swapchain.inc"
 
-int run(const char *library, PostWindow *window = nullptr) {
+int run(const char *library, PostWindow *window = nullptr, bool full = true, bool refresh_probes = false) {
+    const auto started = std::chrono::steady_clock::now();
     core11_passes = core11_skips = core11_failures = 0;
     // Intentionally keep the loader resident until process exit: ICD threads
     // may retain code pointers even after all Vulkan objects are destroyed.
@@ -1491,6 +1497,7 @@ int run(const char *library, PostWindow *window = nullptr) {
     auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(handle, "vkGetInstanceProcAddr"));
 #endif
     if (!gipa) throw std::runtime_error("loader lacks vkGetInstanceProcAddr");
+    row("post.profile","INFO",full ? "full" : "quick","configuration");
 #ifndef _WIN32
     // Probe the real device, including when this POST invocation targets the
     // wrapper. VulkanFix forwards instance/physical handles without wrapping.
@@ -1567,7 +1574,11 @@ int run(const char *library, PostWindow *window = nullptr) {
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES};
         VkPhysicalDeviceVariablePointersFeatures variable_features{
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES};
+        VkPhysicalDeviceExtendedDynamicStateFeaturesEXT counted_viewport{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
         auto append = [&](auto &value) { value.pNext = features.pNext; features.pNext = &value; };
+        if (full && api >= VK_API_VERSION_1_1 && has(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME))
+            append(counted_viewport);
         if (api >= VK_API_VERSION_1_1) append(draw);
         if (api >= VK_API_VERSION_1_1 || has("VK_KHR_multiview")) append(multiview_features);
         if (api >= VK_API_VERSION_1_1 || has("VK_KHR_variable_pointers")) append(variable_features);
@@ -1601,7 +1612,8 @@ int run(const char *library, PostWindow *window = nullptr) {
         feature("synchronization2", sync.synchronization2);
         feature("dynamicRendering", dynamic.dynamicRendering);
         feature("vertexAttributeInstanceRateDivisor", divisor.vertexAttributeInstanceRateDivisor);
-        vkfix::report_driver_trust(probe.instance, physical, native_gipa, row);
+        if (full) vkfix::report_driver_trust(probe.instance, physical, native_gipa, row,refresh_probes);
+        else row("diagnostics.full","SKIP","Full driver defect measurements and detailed Core regressions are available in the full diagnostic", "functional");
         uint32_t count = 0;
         auto qfp = probe.get<PFN_vkGetPhysicalDeviceQueueFamilyProperties>("vkGetPhysicalDeviceQueueFamilyProperties");
         qfp(physical, &count, nullptr);
@@ -1661,6 +1673,14 @@ int run(const char *library, PostWindow *window = nullptr) {
             enable_variable.pNext = const_cast<void *>(dci.pNext); dci.pNext = &enable_variable;
             if (api < VK_API_VERSION_1_1) enabled_extensions.push_back("VK_KHR_variable_pointers");
         }
+        VkPhysicalDeviceExtendedDynamicStateFeaturesEXT enable_counted{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
+        if (counted_viewport.extendedDynamicState && (families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
+            enable_counted.extendedDynamicState = VK_TRUE;
+            enable_counted.pNext = const_cast<void*>(dci.pNext);
+            dci.pNext = &enable_counted;
+            enabled_extensions.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+        }
         if (timeline.timelineSemaphore) {
             enable_timeline.timelineSemaphore = VK_TRUE;
             enable_timeline.pNext = const_cast<void *>(dci.pNext); dci.pNext = &enable_timeline;
@@ -1718,6 +1738,7 @@ int run(const char *library, PostWindow *window = nullptr) {
         dci.ppEnabledExtensionNames = enabled_extensions.data();
         probe.gdpa = probe.get<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr");
         require(probe.get<PFN_vkCreateDevice>("vkCreateDevice")(physical, &dci, nullptr, &probe.device), "create device");
+        if (!full) vkfix::report_driver_trust(probe.instance,physical,native_gipa,row,false,true);
         for (uint32_t core : {VK_API_VERSION_1_0, VK_API_VERSION_1_1, VK_API_VERSION_1_2}) {
             unsigned total = 0, missing = 0;
             if (api >= core) for (const auto &command : commands) if (command.version == core) {
@@ -1731,7 +1752,7 @@ int run(const char *library, PostWindow *window = nullptr) {
                 " entry points checked; " + std::to_string(missing) + " missing; not full conformance");
         }
         run_case("bufferTransfer", [&] { buffer_smoke(probe, physical, family); });
-        if (api >= VK_API_VERSION_1_1) {
+        if (full && api >= VK_API_VERSION_1_1) {
             run_case("core11.queryChain", [&] { core11_query_chain(probe, physical); });
             run_case("core11.formatTransferFeatures", [&] { format_transfer_features_smoke(probe, physical); });
             run_case("core11.imageTypeCopy", [&] { image_type_copy_smoke(probe,physical,family); });
@@ -1840,6 +1861,13 @@ int run(const char *library, PostWindow *window = nullptr) {
                          [&] { negative_viewport_smoke(probe, physical, family, false, false,
                                                        false, false, false, false,
                                                        "core11.negativeViewport"); });
+                if (enable_counted.extendedDynamicState)
+                    run_case("extendedDynamicState.negativeViewportWithCount", [&] {
+                        negative_viewport_smoke(probe, physical, family, true, false, false, false, false, false,
+                            "extendedDynamicState.negativeViewportWithCount", 0, -1, true);
+                    });
+                else row("extendedDynamicState.negativeViewportWithCount", "SKIP",
+                         "extendedDynamicState unavailable", "functional");
                 run_case("core11.dynamicNegativeViewport",
                          [&] { negative_viewport_smoke(probe, physical, family, true, false,
                                                        false, false, false, false,
@@ -1959,7 +1987,7 @@ int run(const char *library, PostWindow *window = nullptr) {
                 row("core11.samplerYcbcrConversion", "SKIP", "feature unavailable", "functional");
             run_case("deviceGroup.enumerate",
                      [&] { device_group_enumeration_smoke(probe, physical); });
-        } else {
+        } else if (full) {
             row("core11.imageTypeCopy", "SKIP", "Vulkan 1.1 unavailable", "functional");
             row("core11.volumeAttachment", "SKIP", "Vulkan 1.1 unavailable", "functional");
             row("core11.volumeInputAttachment", "SKIP", "Vulkan 1.1 unavailable", "functional");
@@ -2043,6 +2071,13 @@ int run(const char *library, PostWindow *window = nullptr) {
             row("deviceGroup.enumerate", "SKIP", "Vulkan 1.1 device group enumeration unavailable",
                 "functional");
         }
+        if (!full && api >= VK_API_VERSION_1_1) {
+            run_case("core11.queryChain",[&] { core11_query_chain(probe,physical); });
+            run_case("core11.bufferMemory2",[&] { buffer_memory2_smoke(probe,physical); });
+            run_case("core11.imageMemory2",[&] { image_memory2_smoke(probe,physical); });
+            run_case("core11.descriptorUpdateTemplate",[&] { descriptor_update_template_smoke(probe); });
+            run_case("deviceQueue2.sameQueue",[&] { device_queue2_smoke(probe,family); });
+        }
         if (timeline.timelineSemaphore) run_case("timelineSemaphore.hostSignalWait", [&] { timeline_smoke(probe, api >= VK_API_VERSION_1_2); });
         else row("timelineSemaphore.hostSignalWait", "SKIP", "feature unavailable", "functional");
         if (reset.hostQueryReset) run_case("hostQueryReset.reset", [&] { query_reset_smoke(probe, physical, family, api >= VK_API_VERSION_1_2, families[family].timestampValidBits != 0); });
@@ -2092,6 +2127,8 @@ int run(const char *library, PostWindow *window = nullptr) {
                   "core11 probes: %u passed, %u skipped, %u failed",
                   core11_passes, core11_skips, core11_failures);
     row("core11.summary", core11_failures ? "FAIL" : "PASS", core11_summary, "functional");
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+    row("post.elapsedMs","INFO",std::to_string(elapsed),"timing");
     row("complete", "INFO", "Inventory and available representative probes completed; not full Vulkan conformance", "completion");
     return 0;
 }
@@ -2099,7 +2136,7 @@ int run(const char *library, PostWindow *window = nullptr) {
 #ifdef VKFIX_POST_JNI
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_launchers_1plugin_renderer_DriverPostNative_run(
-    JNIEnv *env, jobject, jstring library, jobject surface, jobject progress) {
+    JNIEnv *env, jobject, jstring library, jobject surface, jobject progress, jboolean full, jstring cache_directory) {
     if (!library) return nullptr;
     jmethodID on_row = nullptr;
     if (progress) {
@@ -2111,13 +2148,20 @@ Java_com_launchers_1plugin_renderer_DriverPostNative_run(
     }
     const char *path = env->GetStringUTFChars(library, nullptr);
     if (!path) return nullptr;
+    const char* cache = cache_directory ? env->GetStringUTFChars(cache_directory,nullptr) : nullptr;
+    if (cache_directory && !cache) { env->ReleaseStringUTFChars(library,path); return nullptr; }
+    const auto* previous = std::getenv("VULKAN_FIX_DRIVER_PROBE_CACHE_DIR");
+    const bool had_cache = previous != nullptr; const std::string previous_cache = previous ? previous : "";
+    if (cache && *cache) setenv("VULKAN_FIX_DRIVER_PROBE_CACHE_DIR",cache,1);
+    else unsetenv("VULKAN_FIX_DRIVER_PROBE_CACHE_DIR");
+    if (cache) env->ReleaseStringUTFChars(cache_directory,cache);
     std::string report;
     report_sink = &report;
     progress_env = env;
     progress_receiver = progress;
     progress_method = on_row;
     PostWindow *window = surface ? ANativeWindow_fromSurface(env,surface) : nullptr;
-    try { run(path,window); }
+    try { run(path,window,full == JNI_TRUE,full == JNI_TRUE); }
     catch (const std::exception &error) {
         // A pending Java exception returns to the service's error handler.
         // Avoid calling its progress receiver again while that exception exists.
@@ -2129,19 +2173,27 @@ Java_com_launchers_1plugin_renderer_DriverPostNative_run(
     progress_method = nullptr;
     progress_env = nullptr;
     if (window) ANativeWindow_release(window);
+    if (had_cache) setenv("VULKAN_FIX_DRIVER_PROBE_CACHE_DIR",previous_cache.c_str(),1);
+    else unsetenv("VULKAN_FIX_DRIVER_PROBE_CACHE_DIR");
     env->ReleaseStringUTFChars(library, path);
     return env->ExceptionCheck() ? nullptr : env->NewStringUTF(report.c_str());
 }
 #else
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    if (argc > 2) { std::fprintf(stderr, "Usage: %s [loader-library]\n", argv[0]); return 2; }
+    bool full = true, refresh = false; const char* selected = nullptr;
+    for (int i = 1; i < argc; ++i) {
+        if (!std::strcmp(argv[i],"--quick")) full = false;
+        else if (!std::strcmp(argv[i],"--full")) { full = true; refresh = true; }
+        else if (!selected && std::strncmp(argv[i],"--",2)) selected = argv[i];
+        else { std::fprintf(stderr,"Usage: %s [--quick|--full] [loader-library]\n",argv[0]); return 2; }
+    }
 #ifdef _WIN32
     const char *default_loader = "vulkan-1.dll";
 #else
     const char *default_loader = "libvulkan.so";
 #endif
-    try { return run(argc == 2 ? argv[1] : default_loader); }
+    try { return run(selected ? selected : default_loader,nullptr,full,refresh); }
     catch (const std::exception &e) { row("probe", "FAIL", e.what(), "error"); return 1; }
 }
 #endif

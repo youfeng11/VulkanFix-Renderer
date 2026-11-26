@@ -133,7 +133,7 @@ class ReportTest(unittest.TestCase):
                 devices = []
                 for row in rows:
                     self.assertIn(row["status"], {"PASS", "FAIL", "SKIP", "WARN", "INFO"})
-                    self.assertIn(row["evidence"], {"query", "identity", "functional", "completion"})
+                    self.assertIn(row["evidence"], {"query", "identity", "functional", "completion", "configuration", "timing"})
                     if row["name"] == "device":
                         devices.append([])
                     elif devices:
@@ -154,6 +154,19 @@ class ReportTest(unittest.TestCase):
 
 
 class ReadbackNegativeTest(unittest.TestCase):
+    def test_quick_profile_still_detects_missing_gpu_work(self):
+        if not (ADB and BINARY and FAULT_DRIVER and BASE_DRIVER):
+            self.skipTest("supply --adb, --binary, --fault-driver and --base-driver")
+        result = execute([FAULT_DRIVER, "--quick"], {"VKFIX_POST_TEST_DRIVER": BASE_DRIVER,
+                         "VKFIX_POST_TEST_DROP": "copy"}, timeout=90)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        rows = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+        by_name = {row["name"]: row for row in rows}
+        self.assertEqual(by_name["post.profile"]["detail"], "quick")
+        self.assertEqual(by_name["synchronization2.transfer"]["status"], "FAIL")
+        self.assertNotIn("core11.volumeAttachment", by_name)
+        self.assertEqual(rows[-1]["evidence"], "completion")
+
     def test_compute_only_queue_profile(self):
         if not (ADB and BINARY and FAULT_DRIVER and BASE_DRIVER):
             self.skipTest("supply --adb, --binary, --fault-driver and --base-driver")

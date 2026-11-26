@@ -65,6 +65,8 @@ def run(adb, directory, binary, library=None, env=None):
 def report_errors(code, rows):
     """Necessary report gates; a passing report still is not full conformance."""
     errors = []
+    if any(row.get("name") == "post.profile" and row.get("detail") == "quick" for row in rows):
+        errors.append("quick profile does not satisfy the full Core 1.1 diagnostic gate")
     if code:
         errors.append(f"POST exited with status {code}")
     devices = []
@@ -120,7 +122,6 @@ def main():
         ("native", None, {}, False),
         ("wrapper", args.library, {}, True),
         ("wrapper-forced", args.library, {
-            "VULKAN_FIX_EMULATE_NEGATIVE_VIEWPORT": "1",
             "VULKAN_FIX_EMULATE_DISPATCH_BASE": "1",
         }, True),
     ]

@@ -26,6 +26,11 @@ def report():
 
 
 class ReportGateTest(unittest.TestCase):
+    def test_quick_profile_is_not_full_diagnostic_evidence(self):
+        rows = [{"name": "post.profile", "detail": "quick"}, *report()]
+        self.assertTrue(any("quick profile" in error for error in report_errors(0, rows)))
+        rows[0]["detail"] = "full"
+        self.assertEqual(report_errors(0, rows), [])
     def test_basic_execution_cannot_be_missing_or_replaced_by_a_query(self):
         rows = report()
         self.assertTrue(report_errors(0, [row for row in rows if row["name"] != "core11.subgroupBasic"]))

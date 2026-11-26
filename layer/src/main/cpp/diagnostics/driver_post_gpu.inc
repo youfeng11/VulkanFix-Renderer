@@ -245,7 +245,7 @@ void dynamic_rendering_smoke(Probe &p, VkPhysicalDevice physical, uint32_t famil
 void negative_viewport_smoke(Probe &p, VkPhysicalDevice physical, uint32_t family,
                              bool dynamic, bool indirect, bool indexed, bool positive,
                              bool mixed, bool constant_viewport, const char *row_name,
-                             unsigned final_stage = 0, int domain_origin = -1) {
+                             unsigned final_stage = 0, int domain_origin = -1, bool counted = false) {
     GpuProbe gpu(p, physical, family);
     VkAttachmentDescription attachment{};
     attachment.format = VK_FORMAT_R8G8B8A8_UNORM;
@@ -366,11 +366,11 @@ void negative_viewport_smoke(Probe &p, VkPhysicalDevice physical, uint32_t famil
     const uint32_t viewport_count = mixed ? 2u : 1u;
     VkPipelineViewportStateCreateInfo viewport_state{
         VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
-    viewport_state.viewportCount = viewport_count;
+    viewport_state.viewportCount = counted ? 0 : viewport_count;
     viewport_state.pViewports = dynamic ? nullptr : viewports;
     viewport_state.scissorCount = viewport_count;
     viewport_state.pScissors = scissors;
-    VkDynamicState dynamic_viewport = VK_DYNAMIC_STATE_VIEWPORT;
+    VkDynamicState dynamic_viewport = counted ? VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT_EXT : VK_DYNAMIC_STATE_VIEWPORT;
     VkPipelineDynamicStateCreateInfo dynamic_state{
         VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     dynamic_state.dynamicStateCount = 1;
@@ -476,7 +476,9 @@ void negative_viewport_smoke(Probe &p, VkPhysicalDevice physical, uint32_t famil
         0, 0, nullptr, 0, nullptr, 1, &image_barrier);
     p.dev<PFN_vkCmdBeginRenderPass>("vkCmdBeginRenderPass")(cb, &begin, VK_SUBPASS_CONTENTS_INLINE);
     p.dev<PFN_vkCmdBindPipeline>("vkCmdBindPipeline")(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-    if (dynamic)
+    if (counted)
+        p.dev<PFN_vkCmdSetViewportWithCountEXT>("vkCmdSetViewportWithCountEXT")(cb, viewport_count, viewports);
+    else if (dynamic)
         p.dev<PFN_vkCmdSetViewport>("vkCmdSetViewport")(
             cb, 0, viewport_count, viewports);
     VkDeviceSize vertex_offset = 0;

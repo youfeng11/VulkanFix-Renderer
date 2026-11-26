@@ -41,10 +41,11 @@ constexpr TrustCheck trust_checks[]{
 } // namespace
 
 void report_driver_trust(VkInstance instance, VkPhysicalDevice physical, PFN_vkGetInstanceProcAddr gipa,
-                         DriverPostRow row) {
+                         DriverPostRow row, bool refresh, bool cache_only) {
     const NativeDriverProbes probes(instance, physical, gipa);
     for (const auto &check : trust_checks) {
-        const auto result = probes.measure(check.probe);
+        const auto result = cache_only ? probes.cached(check.probe).value_or(DriverProbeAssessment{
+            V::Inconclusive,"no valid cached measurement; run the full diagnostic"}) : probes.measure(check.probe,refresh);
         const char *status = "SKIP";
         switch (result.verdict) {
         case V::Healthy: status = "PASS"; break;
@@ -52,9 +53,15 @@ void report_driver_trust(VkInstance instance, VkPhysicalDevice physical, PFN_vkG
         case V::DefectObserved: status = "FAIL"; break;
         case V::Inconclusive: break;
         }
-        const auto detail = result.verdict == V::Healthy && check.passed_detail ?
+        auto detail = result.verdict == V::Healthy && check.passed_detail ?
             check.passed_detail : std::string(driver_probe_verdict_name(result.verdict)) + ": " + result.detail;
+        if (result.cached) detail += "; cached for this driver and probe revision";
         row(check.name, status, detail, "functional");
+    }
+
+    if (cache_only) {
+        row("driverTrust.workerControl","SKIP","worker execution is checked in the full diagnostic","functional");
+        return;
     }
 
     const auto identity = probes.worker_identity();
