@@ -23,6 +23,7 @@ android {
 
         externalNativeBuild {
             cmake {
+                targets += "vulkan_fix"
                 cppFlags("-std=c++17")
                 arguments(
                     "-DANDROID_STL=c++_static",
