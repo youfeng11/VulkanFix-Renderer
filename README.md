@@ -50,9 +50,11 @@ sampler、UBO、push descriptor、tiler 和 MSAA 数组 resolve 的驱动测量�
 
 tiler 保护通过直接绘制、间接绘制及可用的多重间接绘制压力探针选择，比较单个 render pass 与分批 LOAD 延续的输出。全部通过时保留原始路径；测出异常或无法确定时保留有界批次保护。需要保护的设备会使用可延续的 render pass 模拟动态渲染。`VULKAN_FIX_MALI_TILER_GUARD=1/0` 可强制启用或关闭，名称仅为兼容已有设置，判定不再限定 Mali。压力探针是代表性负载，仍需按实际游戏和光影回归。
 
-打开 VulkanFix 应用，切换“VulkanFix”或“原生驱动”，点击“开始检测”。首页汇总执行结果，检查项目可分组展开，点按项目查看原始诊断。“复制报告”保留两种模式的完整结果。检测过程中显示进度，可随时停止；连续 120 秒未收到新结果时结束探测进程。探测中止后会保存已返回的结果和中止原因。
+打开 VulkanFix 应用，切换“VulkanFix”或“原生驱动”，默认执行“快速检测”：检查入口、基础内存读回、绘制及同步，复用当前驱动已有的明确测量结果。选择“完整诊断（重新测量驱动）”会重新执行全部原生驱动测量和详细兼容性探针。两档报告分别保留，重新打开页面会显示上次结果及耗时；“复制报告”包含原生／VulkanFix 两档已有报告。检测过程中显示进度，可随时停止；连续 120 秒未收到新结果时结束探测进程。探测中止后会保存已返回的结果和中止原因。
 
-- Core：检查 Vulkan 1.0、1.1、1.2 的 178 个命令入口，并执行内存、查询、绘制和同步探针。1.1 覆盖必需能力及部分最低限制、查询链、内存绑定、descriptor template、multiview、SSBO 数组特化、dispatch base 和负 viewport 等路径；负 viewport 包含 VS 内部 Position 读写、GS 发射顶点和 TES 输出的静态/动态绘制读回。多 viewport 和可选着色器阶段仅在对应特性受支持且已启用时测试。`VULKAN_FIX_EMULATE_DISPATCH_BASE=1` 和 `VULKAN_FIX_EMULATE_NEGATIVE_VIEWPORT=1` 可强制验证模拟路径。`core11.summary` 仅汇总这些探针；`tools/verify_core11_post.py` 还会拒绝必需能力缺失及其他功能探针失败的报告，不会把所有原生测试失败自动归因于驱动。
+明确的驱动测量结果保存在应用私有缓存中，按设备／驱动版本、pipeline UUID、探针版本和加载器身份匹配，供 POST 与渲染器复用。更新驱动或探针版本后重新测量；不确定和未完成的结果不持久保存，完整诊断会刷新旧记录。清除应用缓存也会清除这些测量。该缓存用于检测应用进程，不会擅自更改启动器的缓存目录。
+
+- Core：检查 Vulkan 1.0、1.1、1.2 的 178 个命令入口，并执行内存、查询、绘制和同步探针。1.1 覆盖必需能力及部分最低限制、查询链、内存绑定、descriptor template、multiview、SSBO 数组特化、dispatch base 和负 viewport 等路径；负 viewport 包含 VS 内部 Position 读写、GS 发射顶点和 TES 输出的静态/动态绘制读回。多 viewport 和可选着色器阶段仅在对应特性受支持且已启用时测试。负 viewport 读回会直接覆盖兼容路径。`VULKAN_FIX_EMULATE_DISPATCH_BASE=1` 可强制验证 dispatch base 模拟。`core11.summary` 仅汇总这些探针；`tools/verify_core11_post.py` 还会拒绝必需能力缺失及其他功能探针失败的报告，不会把所有原生测试失败自动归因于驱动。
 - 缺少原生 multiview 时，默认按视图回放绘制，支持 32 个视图；自检逐层读回不同的 `gl_ViewIndex` 颜色。`VULKAN_FIX_SOFTWARE_MULTIVIEW=0` 可关闭此回退用于诊断。
 - 缺少原生 relaxed block layout 时，将缓冲区结构中的向量成员拆为保持原字节偏移的标量成员；自检检查偏移 4 的 `vec3`、动态分量写入、原子操作及相邻数据。
 - 缺少 maintenance2 时，通过独立的曲面细分评估着色器变体模拟左下 domain origin，保持 `TessCoord` 值；自检比较左上/左下原点下的绕序和背面剔除结果。
@@ -88,12 +90,29 @@ tiler 保护通过直接绘制、间接绘制及可用的多重间接绘制压�
 
 渲染器与 POST 共用驱动测量控制器。控制器负责身份校验、缓存和对照判定，原生 GPU 探针只编入独立探针进程。每项测量按驱动身份缓存，缓存满时优先淘汰最久未使用的已完成结果。报告区分已观察到的缺陷和已验证的修复，兼容模块依据对应测量和可用的替代路径选择是否回退。
 
-开发者也可使用独立工具 `vulkanfix_driver_post`，输出为 JSON Lines；`evidence=query` 表示声明和入口查询，`evidence=functional` 表示实际执行探针。命令行没有 Android 测试窗口时会跳过呈现探针。
+开发者也可使用独立工具 `vulkanfix_driver_post`，输出为 JSON Lines；`evidence=query` 表示声明和入口查询，`evidence=functional` 表示实际执行探针。命令行默认保留完整检测，`--quick` 执行快速检测，`--full` 强制重新测量；设置 `VULKAN_FIX_DRIVER_PROBE_CACHE_DIR` 可使用已存在的私有缓存目录。`post.profile` 标记范围，`post.elapsedMs` 记录耗时；快速报告不能代替完整 Core 1.1 验证。命令行没有 Android 测试窗口时会跳过呈现探针。
 
 工具可从 `layer/src/main/cpp/diagnostics` 独立配置 CMake（不需要构建 SPIRV-Tools），也可在主 CMake 构建中启用 `-DVULKAN_FIX_BUILD_DRIVER_POST=ON`，构建目标 `vulkanfix_driver_post`。使用 Android NDK 工具链和设备对应 ABI。
 在设备独立进程中运行 `timeout 30 ./vulkanfix_driver_post`；可传入加载器路径以检查 VulkanFix，例如 `timeout 30 ./vulkanfix_driver_post /path/to/libvulkanfix.so`。不要在游戏进程中运行自检；外层超时用于处理驱动函数本身卡住的情况。
 
 Core 命令清单由固定版本的 Khronos 注册表生成：`python tools/generate_driver_post_commands.py --check` 检查是否同步，`python -B tools/test_driver_post.py` 检查清单和分发表。
+
+## 源码结构
+
+项目正在参考 MobileGL 的前端、状态和后端分层重构，对外保留 Vulkan 接口。公开入口与函数地址分发由 `vulkanfix_frontend` 对象目标编译，随其他组件一起链接进 `libvulkanfix.so`。`vulkan_entry.cpp` 负责库初始化。设备和资源生命周期、查询、录制及提交由 `runtime` 协调；兼容组件内部的依赖仍在整理。
+
+| 目录 | 职责 |
+| --- | --- |
+| `frontend` | Vulkan 公开入口、函数地址分发与捕获触发接口 |
+| `pipe` | 进程内的多视图命令回放。按视图恢复分段前的状态，执行录制的命令，并在回放失败时关闭已开始的查询。 |
+| `state` | 实例与物理设备归属、逻辑设备身份、着色器阶段快照、交换链元数据、动态视口记录及命令缓冲区、命令池与队列归属 |
+| `backend` | 原生函数表、时间线、持久缓存与延迟帧缓冲的函数快照和每设备能力 |
+| `shader` | SPIR-V 转换与专门化，由渲染器和视口改写测试共用 `vulkanfix_shader` 静态库 |
+| `diagnostics` / `policy` | 分别提供测量证据与修复选择 |
+| `runtime` | 实例、设备与资源生命周期、能力/格式查询、管线与渲染通道准备、持久管线缓存、延迟帧缓冲、Android 表面与模拟交换链、调度与命令执行 |
+| `core` / `modules` | 入口协调与兼容组件。渲染器和常规回归共用 `vulkanfix_core` 和 `vulkanfix_modules` 的对象文件。驱动加载器分别链接，兼容模块在加载时注册 |
+
+运行时服务显式接收设备或命令后端上下文；录制数据拥有快照，回放不依赖临时服务对象。状态锁释放后再调用模块与驱动。策略层不启动测量或读取环境变量，原生能力只取自创建成功的设备版本和已启用扩展。
 
 ## 许可证
 
