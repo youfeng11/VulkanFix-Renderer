@@ -425,6 +425,19 @@ void run_timeline_regressions(void (*check)(bool, const char *)) {
               snapshots.back().signals == std::vector<VkSemaphore>{signal2.semaphore} &&
               snapshots.back().signal_values.empty(),
           "measured submit2 route forwards whole-scope binary signaling through legacy submit");
+    std::vector<VkSemaphoreSubmitInfo> many_waits(128, signal2);
+    std::vector<VkSemaphore> expected_waits;
+    for (size_t i = 0; i < many_waits.size(); ++i) {
+        many_waits[i].semaphore = (VkSemaphore)(uintptr_t)(0xa000 + i);
+        expected_waits.push_back(many_waits[i].semaphore);
+    }
+    auto large_submit = info2;
+    large_submit.waitSemaphoreInfoCount = static_cast<uint32_t>(many_waits.size());
+    large_submit.pWaitSemaphoreInfos = many_waits.data();
+    check(manager.dispatch_queue_submit2(b0, 1, &large_submit, VK_NULL_HANDLE) == VK_SUCCESS &&
+              snapshots.back().waits == expected_waits &&
+              snapshots.back().signals == std::vector<VkSemaphore>{signal2.semaphore},
+          "large submit2 wait lists retain semaphore order beyond inline conversion storage");
     VkSubmitInfo2 pair[]{info2, info2};
     auto early_signal = signal2;
     early_signal.semaphore = (VkSemaphore)0x9001;

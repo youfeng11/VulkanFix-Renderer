@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <vector>
 #include <algorithm>
+#include <memory_resource>
 
 REGISTER_LAYER_MODULE(Synchronization2Module);
 Synchronization2Module::Synchronization2Module() {
@@ -614,19 +615,19 @@ bool Synchronization2Module::on_queue_submit2(
     const VkSubmitInfo2* pSubmits,
     VkFence fence,
     VkResult& outResult
-) {
+) try {
     VkDevice device = LayerManager::get().get_device_for_queue(queue);
+    const bool native_sync2 = is_device_native(device);
     bool emulated_timeline = false;
-    if (pSubmits)
-        for (uint32_t s = 0; s < submitCount; ++s) {
-            for (uint32_t i = 0; i < pSubmits[s].waitSemaphoreInfoCount; ++i)
+    if (native_sync2 && pSubmits)
+        for (uint32_t s = 0; s < submitCount && !emulated_timeline; ++s) {
+            for (uint32_t i = 0; i < pSubmits[s].waitSemaphoreInfoCount && !emulated_timeline; ++i)
                 emulated_timeline |= LayerManager::get().is_timeline_semaphore(
                     device, pSubmits[s].pWaitSemaphoreInfos[i].semaphore);
-            for (uint32_t i = 0; i < pSubmits[s].signalSemaphoreInfoCount; ++i)
+            for (uint32_t i = 0; i < pSubmits[s].signalSemaphoreInfoCount && !emulated_timeline; ++i)
                 emulated_timeline |= LayerManager::get().is_timeline_semaphore(
                     device, pSubmits[s].pSignalSemaphoreInfos[i].semaphore);
         }
-    const bool native_sync2 = is_device_native(device);
     const bool measured_fallback = native_sync2 && prefers_legacy_submit(device) &&
         (!submitCount || (pSubmits && can_use_legacy_submit(submitCount, pSubmits)));
     if (native_sync2 && !emulated_timeline && !vkfix::TimelineScheduler::get().active(device)) {
@@ -646,25 +647,32 @@ bool Synchronization2Module::on_queue_submit2(
     }
 
     struct SubmitStorage {
-        std::vector<VkSemaphore> waitSemaphores;
-        std::vector<VkPipelineStageFlags> waitDstStageMask;
-        std::vector<uint64_t> waitValues;
-        std::vector<VkCommandBuffer> commandBuffers;
-        std::vector<VkSemaphore> signalSemaphores;
-        std::vector<uint64_t> signalValues;
+        explicit SubmitStorage(std::pmr::memory_resource* memory)
+            : waitSemaphores(memory), waitDstStageMask(memory), waitValues(memory),
+              commandBuffers(memory), signalSemaphores(memory), signalValues(memory) {}
+        std::pmr::vector<VkSemaphore> waitSemaphores;
+        std::pmr::vector<VkPipelineStageFlags> waitDstStageMask;
+        std::pmr::vector<uint64_t> waitValues;
+        std::pmr::vector<VkCommandBuffer> commandBuffers;
+        std::pmr::vector<VkSemaphore> signalSemaphores;
+        std::pmr::vector<uint64_t> signalValues;
         VkTimelineSemaphoreSubmitInfo timelineInfo{};
         VkProtectedSubmitInfo protectedInfo{};
         bool hasTimelineValues = false;
         bool hasProtected = false;
     };
 
-    std::vector<SubmitStorage> storages(submitCount);
-    std::vector<VkSubmitInfo> v1Submits(submitCount);
+    // Ordinary frame submits fit in local storage. Larger batches spill to the heap.
+    alignas(std::max_align_t) std::byte local[1024];
+    std::pmr::monotonic_buffer_resource memory(local, sizeof(local));
+    std::pmr::vector<SubmitStorage> storages(&memory);
+    storages.reserve(submitCount);
+    std::pmr::vector<VkSubmitInfo> v1Submits(submitCount, &memory);
     const bool include_native_values = measured_fallback && LayerManager::get().has_native_timeline_submit(device);
 
     for (uint32_t s = 0; s < submitCount; ++s) {
         const auto& sub2 = pSubmits[s];
-        auto& storage = storages[s];
+        auto& storage = storages.emplace_back(&memory);
 
         if (sub2.pWaitSemaphoreInfos && sub2.waitSemaphoreInfoCount > 0) {
             storage.waitSemaphores.reserve(sub2.waitSemaphoreInfoCount);
@@ -742,5 +750,8 @@ bool Synchronization2Module::on_queue_submit2(
         LOGI("synchronization2: emulated %llu vkQueueSubmit2 call(s)",
              static_cast<unsigned long long>(submit_index));
     }
+    return true;
+} catch (const std::bad_alloc&) {
+    outResult = VK_ERROR_OUT_OF_HOST_MEMORY;
     return true;
 }

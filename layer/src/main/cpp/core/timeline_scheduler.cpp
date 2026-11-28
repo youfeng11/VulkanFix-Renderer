@@ -3,6 +3,7 @@
 #include "native_queue_route.h"
 #include "vk_pnext.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <list>
@@ -484,14 +485,17 @@ struct Device {
 } // namespace
 struct TimelineScheduler::State {
     std::mutex mutex;
+    std::atomic<bool> has_devices{false};
     std::map<uint64_t, std::shared_ptr<Device>> devices;
     std::map<uint64_t, std::pair<std::weak_ptr<Device>, size_t>> queues;
     std::shared_ptr<Device> device(VkDevice d) {
+        if (!has_devices.load(std::memory_order_acquire)) return {};
         std::lock_guard<std::mutex> lock(mutex);
         auto it = devices.find((uint64_t)(uintptr_t)d);
         return it == devices.end() ? nullptr : it->second;
     }
     std::pair<std::shared_ptr<Device>, size_t> queue(VkQueue q) {
+        if (!has_devices.load(std::memory_order_acquire)) return {};
         std::lock_guard<std::mutex> lock(mutex);
         auto it = queues.find((uint64_t)(uintptr_t)q);
         return it == queues.end() ? std::make_pair(std::shared_ptr<Device>{}, size_t(0))
@@ -549,6 +553,7 @@ VkResult TimelineScheduler::start(VkDevice device, const VkDeviceCreateInfo &inf
             state->devices.erase((uint64_t)(uintptr_t)device);
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
+        state->has_devices.store(true, std::memory_order_release);
         return VK_SUCCESS;
     } catch (const std::bad_alloc &) {
         return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -571,6 +576,7 @@ void TimelineScheduler::stop(VkDevice device) {
     for (auto &q : d->queues)
         state->queues.erase((uint64_t)(uintptr_t)q.handle);
     state->devices.erase((uint64_t)(uintptr_t)device);
+    state->has_devices.store(!state->devices.empty(), std::memory_order_release);
 }
 bool TimelineScheduler::active(VkDevice device) {
     return bool(state->device(device));

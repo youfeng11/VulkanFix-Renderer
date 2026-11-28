@@ -471,6 +471,8 @@ bool TimelineSemaphoreModule::on_wait_semaphores(VkDevice device, const VkSemaph
         outResult = VK_SUCCESS;
         return true;
     }
+    if (m_active_timeline_count.load(std::memory_order_relaxed) == 0)
+        return false;
     std::vector<std::shared_ptr<TimelineSemaphoreState>> states(info->semaphoreCount);
     bool emulated = false, has_native = false;
     {
