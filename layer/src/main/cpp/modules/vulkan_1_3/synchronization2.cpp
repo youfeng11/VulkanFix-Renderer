@@ -500,29 +500,28 @@ bool Synchronization2Module::on_cmd_pipeline_barrier2(
 
     vkfix::backend::lower_dependency(*pDependencyInfo, v1MemBarriers, v1BufBarriers,
         v1ImgBarriers, combinedSrc, combinedDst);
-    if (combinedSrc == 0) combinedSrc = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    if (combinedDst == 0) combinedDst = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    // Legacy barriers need nonzero masks: TOP has an empty source scope,
+    // and BOTTOM has an empty destination scope.
+    if (combinedSrc == 0) combinedSrc = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    if (combinedDst == 0) combinedDst = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
 
-    // Vulkan specification VUID: If access mask != 0, stage mask cannot be TOP_OF_PIPE / BOTTOM_OF_PIPE
-    bool has_src_access = false;
-    bool has_dst_access = false;
-    for (uint32_t i = 0; i < pDependencyInfo->memoryBarrierCount; ++i) {
-        if (v1MemBarriers[i].srcAccessMask) has_src_access = true;
-        if (v1MemBarriers[i].dstAccessMask) has_dst_access = true;
-    }
-    for (uint32_t i = 0; i < pDependencyInfo->bufferMemoryBarrierCount; ++i) {
-        if (v1BufBarriers[i].srcAccessMask) has_src_access = true;
-        if (v1BufBarriers[i].dstAccessMask) has_dst_access = true;
-    }
-    for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; ++i) {
-        if (v1ImgBarriers[i].srcAccessMask) has_src_access = true;
-        if (v1ImgBarriers[i].dstAccessMask) has_dst_access = true;
-    }
-    if (has_src_access && (combinedSrc == VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT || combinedSrc == 0)) {
-        combinedSrc = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    }
-    if (has_dst_access && (combinedDst == VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT || combinedDst == 0)) {
-        combinedDst = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    // Only these endpoint stages need widening based on the converted access masks.
+    if (combinedSrc == VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT ||
+        combinedDst == VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT) {
+        VkAccessFlags src_access = 0, dst_access = 0;
+        const auto collect_access = [&](const auto* barriers, uint32_t count) {
+            for (uint32_t i = 0; i < count; ++i) {
+                src_access |= barriers[i].srcAccessMask;
+                dst_access |= barriers[i].dstAccessMask;
+            }
+        };
+        collect_access(v1MemBarriers, pDependencyInfo->memoryBarrierCount);
+        collect_access(v1BufBarriers, pDependencyInfo->bufferMemoryBarrierCount);
+        collect_access(v1ImgBarriers, pDependencyInfo->imageMemoryBarrierCount);
+        if (src_access && combinedSrc == VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT)
+            combinedSrc = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        if (dst_access && combinedDst == VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT)
+            combinedDst = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     }
 
     const auto& dt = LayerManager::get().get_dispatch_table(device);

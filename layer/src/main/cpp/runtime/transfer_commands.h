@@ -17,6 +17,7 @@ public:
     void resolve_image(VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout, uint32_t, const VkImageResolve*);
     void copy_query_results(VkCommandBuffer, VkQueryPool, uint32_t, uint32_t, VkBuffer, VkDeviceSize, VkDeviceSize, VkQueryResultFlags);
 private:
+    VkImageLayout buffer_copy_layout(VkDevice device, VkImage image, VkImageLayout layout) const;
     ImageCommandContext context_;
 };
 }

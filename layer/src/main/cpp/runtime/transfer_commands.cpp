@@ -125,7 +125,8 @@ void TransferCommands::clear_color(
     const auto device = backend.device;
     const auto& dt = *backend.native;
     if (dt.CmdClearColorImage) {
-        if (context_.policy_for_device(context_.owner,device).legacy_layouts) imageLayout = vkfix::attachment_image_layout(device,image,imageLayout);
+        if (imageLayout != VK_IMAGE_LAYOUT_GENERAL && context_.policy_for_device(context_.owner,device).legacy_layouts)
+            imageLayout = vkfix::attachment_image_layout(device,image,imageLayout);
         dt.CmdClearColorImage(commandBuffer, image, imageLayout, pColor, rangeCount, pRanges);
     }
 }
@@ -148,6 +149,15 @@ void TransferCommands::clear_depth_stencil(
     }
 }
 
+VkImageLayout TransferCommands::buffer_copy_layout(VkDevice device, VkImage image, VkImageLayout layout) const {
+    // GENERAL is already valid for both separate depth/stencil and aliased images.
+    if (layout == VK_IMAGE_LAYOUT_GENERAL) return layout;
+    const auto combined = LayoutCompat::sanitize(layout);
+    if (combined != layout && LayoutCompat::get().is_emulated(device)) layout = combined;
+    return context_.policy_for_device(context_.owner,device).legacy_layouts
+        ? vkfix::attachment_image_layout(device,image,layout) : layout;
+}
+
 void TransferCommands::buffer_to_image(
     VkCommandBuffer commandBuffer,
     VkBuffer srcBuffer,
@@ -161,11 +171,8 @@ void TransferCommands::buffer_to_image(
     const auto device = backend.device;
     const auto& dt = *backend.native;
     if (dt.CmdCopyBufferToImage) {
-        VkImageLayout layout = LayoutCompat::get().is_emulated(device)
-            ? LayoutCompat::sanitize(dstImageLayout) : dstImageLayout;
-        if (context_.policy_for_device(context_.owner,device).legacy_layouts) layout = vkfix::attachment_image_layout(device,dstImage,layout);
         dt.CmdCopyBufferToImage(commandBuffer, srcBuffer, dstImage,
-                                layout, regionCount, pRegions);
+                                buffer_copy_layout(device,dstImage,dstImageLayout), regionCount, pRegions);
     }
 }
 
@@ -182,11 +189,8 @@ void TransferCommands::image_to_buffer(
     const auto device = backend.device;
     const auto& dt = *backend.native;
     if (dt.CmdCopyImageToBuffer) {
-        VkImageLayout layout = LayoutCompat::get().is_emulated(device)
-            ? LayoutCompat::sanitize(srcImageLayout) : srcImageLayout;
-        if (context_.policy_for_device(context_.owner,device).legacy_layouts) layout = vkfix::attachment_image_layout(device,srcImage,layout);
         dt.CmdCopyImageToBuffer(commandBuffer, srcImage,
-                                layout, dstBuffer, regionCount, pRegions);
+                                buffer_copy_layout(device,srcImage,srcImageLayout), dstBuffer, regionCount, pRegions);
     }
 }
 

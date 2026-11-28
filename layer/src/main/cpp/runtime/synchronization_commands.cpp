@@ -177,19 +177,29 @@ void SynchronizationCommands::barrier2(
 
     const VkDependencyInfo* info = pInfoToUse;
     VkDependencyInfo sanitized_info{};
-    static thread_local std::vector<VkImageMemoryBarrier2> sanitized_barriers;
-    sanitized_barriers.clear();
     if (LayoutCompat::get().any_emulated() && info != nullptr &&
         info->imageMemoryBarrierCount > 0 && info->pImageMemoryBarriers != nullptr) {
-        sanitized_barriers.assign(
-            info->pImageMemoryBarriers, info->pImageMemoryBarriers + info->imageMemoryBarrierCount);
-        for (auto& barrier : sanitized_barriers) {
-            barrier.oldLayout = LayoutCompat::sanitize(barrier.oldLayout);
-            barrier.newLayout = LayoutCompat::sanitize(barrier.newLayout);
+        const auto* images = info->pImageMemoryBarriers;
+        for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
+            const auto old_layout = LayoutCompat::sanitize(images[i].oldLayout);
+            const auto new_layout = LayoutCompat::sanitize(images[i].newLayout);
+            if (old_layout == images[i].oldLayout && new_layout == images[i].newLayout)
+                continue;
+            static thread_local std::vector<VkImageMemoryBarrier2> sanitized_barriers;
+            if (info != &sanitized_info) {
+                try {
+                    sanitized_barriers.assign(images, images + info->imageMemoryBarrierCount);
+                } catch (const std::bad_alloc&) {
+                    vkfix::MultiviewCommands::get().record_error(commandBuffer, VK_ERROR_OUT_OF_HOST_MEMORY);
+                    return;
+                }
+                sanitized_info = *info;
+                sanitized_info.pImageMemoryBarriers = sanitized_barriers.data();
+                info = &sanitized_info;
+            }
+            sanitized_barriers[i].oldLayout = old_layout;
+            sanitized_barriers[i].newLayout = new_layout;
         }
-        sanitized_info = *info;
-        sanitized_info.pImageMemoryBarriers = sanitized_barriers.data();
-        info = &sanitized_info;
     }
 
     if (context_.synchronization_module && context_.synchronization_module->is_enabled()) {

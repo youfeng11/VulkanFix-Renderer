@@ -83,8 +83,15 @@ struct Observer : IVulkanLayerModule {
     bool handled = false;
     unsigned calls = 0;
     const VkDependencyInfo* observed = nullptr;
+    std::vector<VkImageLayout> new_layouts;
     const char* get_name() const override { return "image command observer"; }
-    bool on_cmd_pipeline_barrier2(VkCommandBuffer, const VkDependencyInfo* info) override { ++calls; observed = info; return handled; }
+    bool on_cmd_pipeline_barrier2(VkCommandBuffer, const VkDependencyInfo* info) override {
+        ++calls; observed = info;
+        new_layouts.clear();
+        for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i)
+            new_layouts.push_back(info->pImageMemoryBarriers[i].newLayout);
+        return handled;
+    }
 };
 }
 void run_image_command_runtime_regressions(void (*check)(bool,const char*)) {
@@ -111,14 +118,20 @@ void run_image_command_runtime_regressions(void (*check)(bool,const char*)) {
     dependency.pImageMemoryBarriers = &image_barrier;
     VkImageMemoryBarrier legacy_image{};
     vkfix::backend::lower_dependency(dependency, nullptr, nullptr, &legacy_image, source, destination);
-    check(source == (VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT |
-                     VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT) &&
+    check(source == (VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT) &&
           destination == (VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) &&
           legacy_memory.srcAccessMask == VK_ACCESS_TRANSFER_WRITE_BIT &&
           legacy_memory.dstAccessMask == VK_ACCESS_SHADER_READ_BIT &&
           legacy_image.oldLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL &&
           legacy_image.newLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
           "legacy synchronization accumulates stages across dependencies and translates access masks and depth layouts");
+    check(vkfix::backend::legacy_stage_mask(VK_PIPELINE_STAGE_2_COPY_BIT |
+              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) ==
+              (VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) &&
+          vkfix::backend::legacy_stage_mask(VK_PIPELINE_STAGE_2_COPY_BIT |
+              VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR) ==
+              (VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT),
+          "copy stage lowering retains concurrent scopes and widens only for unmapped stages");
     providers = {};
     std::array<vkfix::backend::DeviceDispatchTable,2> native{table<0>(),table<1>()};
     vkfix::state::ExecutionState execution;
@@ -142,8 +155,8 @@ void run_image_command_runtime_regressions(void (*check)(bool,const char*)) {
         VkBufferImageCopy buffer_region{}; buffer_region.bufferOffset = 32; buffer_region.imageSubresource = copy.srcSubresource; buffer_region.imageExtent = copy.extent;
         transfer.buffer_to_image(p.command,buffer,image,VK_IMAGE_LAYOUT_GENERAL,1,&buffer_region);
         transfer.image_to_buffer(p.command,image,VK_IMAGE_LAYOUT_GENERAL,buffer,1,&buffer_region);
-        check(p.images == 3 && p.policies == 3 && !p.physicals && !std::memcmp(&copy,&original_copy,sizeof copy) && buffer_region.bufferOffset == 32,
-            "image command runtime routes image transfers with one policy read per command and preserves caller regions");
+        check(p.images == 3 && p.policies == 1 && !p.physicals && !std::memcmp(&copy,&original_copy,sizeof copy) && buffer_region.bufferOffset == 32,
+            "GENERAL buffer-image transfers preserve caller regions and bypass layout policy queries in both directions");
 
         if (!i) p.policy.native_routes = 0;
         VkImageMemoryBarrier image_barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER}; image_barrier.oldLayout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL; image_barrier.newLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
@@ -173,6 +186,26 @@ void run_image_command_runtime_regressions(void (*check)(bool,const char*)) {
         sync.barrier2(p.command,&dependency);
         check(observer.calls == 1 && observer.observed == &dependency && p.barriers2 == i && p.backends == backends + i,
             "image command runtime sends original legacy barrier2 inputs to emulation before optimizer and native lookup");
+        if (!p.policy.legacy_layouts) {
+            LayoutCompat::get().set_device_emulated(p.device,true);
+            VkImageMemoryBarrier2 common{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+            common.oldLayout = common.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            std::array<VkImageMemoryBarrier2,3> images{common,common,common};
+            dependency.imageMemoryBarrierCount = uint32_t(images.size());
+            dependency.pImageMemoryBarriers = images.data();
+            sync.barrier2(p.command,&dependency);
+            check(observer.observed == &dependency,
+                "already compatible image barriers retain the caller's dependency info");
+            images[1].newLayout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
+            images[2].newLayout = VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL;
+            sync.barrier2(p.command,&dependency);
+            check(observer.new_layouts == std::vector<VkImageLayout>{VK_IMAGE_LAYOUT_GENERAL,
+                      VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL} &&
+                  images[1].newLayout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL &&
+                  images[2].newLayout == VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
+                "mixed barrier batches preserve the prefix and translate each changed layout without editing the input");
+            LayoutCompat::get().remove_device(p.device);
+        }
         sync.timestamp2(p.command,event_stage,(VkQueryPool)uint64_t(0xf266),3);
         check(p.timestamps == 1,"image command runtime retains the legacy timestamp stage fallback when native timestamp2 is absent");
 

@@ -9,18 +9,18 @@ VkPipelineStageFlags legacy_stage_mask(VkPipelineStageFlags2 flags2) {
     // LATE_FRAGMENT_TESTS (0x200), COLOR_ATTACHMENT_OUTPUT (0x400), COMPUTE_SHADER (0x800),
     // TRANSFER / ALL_TRANSFER (0x1000), BOTTOM_OF_PIPE (0x2000), HOST (0x4000),
     // ALL_GRAPHICS (0x8000), ALL_COMMANDS (0x10000)
-    VkPipelineStageFlags out = (VkPipelineStageFlags)(flags2 & 0x0001FFFFULL);
-
-    if (flags2 & (VK_PIPELINE_STAGE_2_COPY_BIT |
-                  VK_PIPELINE_STAGE_2_RESOLVE_BIT |
-                  VK_PIPELINE_STAGE_2_BLIT_BIT |
-                  VK_PIPELINE_STAGE_2_CLEAR_BIT |
-                  VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
-                  VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT_KHR)) {
+    constexpr VkPipelineStageFlags2 legacy_core = 0x0001FFFFULL;
+    constexpr VkPipelineStageFlags2 transfer = VK_PIPELINE_STAGE_2_COPY_BIT |
+        VK_PIPELINE_STAGE_2_RESOLVE_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT;
+    constexpr VkPipelineStageFlags2 vertex_input = VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+        VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT;
+    constexpr VkPipelineStageFlags2 mapped = legacy_core | transfer | vertex_input |
+        VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
+    VkPipelineStageFlags out = static_cast<VkPipelineStageFlags>(flags2 & legacy_core);
+    if (flags2 & transfer) {
         out |= VK_PIPELINE_STAGE_TRANSFER_BIT;
     }
-    if (flags2 & (VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
-                  VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT)) {
+    if (flags2 & vertex_input) {
         out |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
     }
     if (flags2 & VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT) {
@@ -29,19 +29,8 @@ VkPipelineStageFlags legacy_stage_mask(VkPipelineStageFlags2 flags2) {
                 VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT |
                 VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT);
     }
-    if (flags2 & (VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR |
-                  VK_PIPELINE_STAGE_2_VIDEO_ENCODE_BIT_KHR |
-                  VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
-                  VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
-                  VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
-                  VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
-                  VK_PIPELINE_STAGE_2_COPY_BIT)) {
-        out |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    }
-
-    if (out == 0 && flags2 != 0) {
-        out = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    }
+    // Preserve unmapped stage scopes even when they accompany a mapped bit.
+    if (flags2 & ~mapped) out |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     return out;
 }
 
