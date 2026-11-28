@@ -81,8 +81,8 @@ size_t DynamicRenderingModule::DynamicRenderPassKeyHash::operator()(const Dynami
 size_t DynamicRenderingModule::FramebufferKeyHash::operator()(const FramebufferKey& k) const {
     size_t seed = std::hash<VkDevice>{}(k.device);
     hash_combine(seed, std::hash<VkRenderPass>{}(k.renderPass));
-    for (uint32_t i = 0; i < k.viewCount; ++i) {
-        hash_combine(seed, std::hash<VkImageView>{}(k.views[i]));
+    for (VkImageView view : k.views) {
+        hash_combine(seed, std::hash<VkImageView>{}(view));
     }
     hash_combine(seed, (size_t)k.width);
     hash_combine(seed, (size_t)k.height);
@@ -871,9 +871,24 @@ void DynamicRenderingModule::on_post_get_swapchain_images(
     }
 }
 
+std::vector<VkAttachmentDescription> DynamicRenderingModule::DynamicRenderPassKey::native_attachments() const {
+    std::vector<VkAttachmentDescription> result;
+    result.reserve(colorAttachments.size() + has_depth_stencil + resolveAttachments.size());
+    const auto append = [&](const AttachmentDesc& a) {
+        result.push_back({0, a.format, a.samples, a.loadOp, a.storeOp, a.stencilLoadOp,
+                          a.stencilStoreOp, a.initialLayout, a.finalLayout});
+    };
+    // Missing color and resolve slots have no reference layout or framebuffer view.
+    for (const auto& a : colorAttachments)
+        if (a.refLayout != VK_IMAGE_LAYOUT_UNDEFINED) append(a);
+    if (has_depth_stencil) append(depthStencilAttachment);
+    for (const auto& a : resolveAttachments)
+        if (a.refLayout != VK_IMAGE_LAYOUT_UNDEFINED) append(a);
+    return result;
+}
+
 VkRenderPass DynamicRenderingModule::continuation_render_pass(
     VkDevice device, const DynamicRenderPassKey& originalKey,
-    const std::vector<VkAttachmentDescription>& attachments,
     const std::vector<VkAttachmentReference>& colorRefs,
     const VkAttachmentReference* depthRef, const VkRenderingInfo& rendering) {
     thread_local DynamicRenderPassKey key;
@@ -895,15 +910,7 @@ VkRenderPass DynamicRenderingModule::continuation_render_pass(
         auto it = m_dynamic_rp_cache.find(key);
         if (it != m_dynamic_rp_cache.end()) return it->second;
     }
-    // Most begins hit the LOAD cache. Copy attachment storage only on a miss.
-    auto preserved = attachments;
-    for (uint32_t i = 0; i < key.colorAttachmentCount; ++i)
-        if (colorRefs[i].attachment != VK_ATTACHMENT_UNUSED)
-            preserved[colorRefs[i].attachment].loadOp = key.colorAttachments[i].loadOp;
-    if (depthRef) {
-        preserved[depthRef->attachment].loadOp = key.depthStencilAttachment.loadOp;
-        preserved[depthRef->attachment].stencilLoadOp = key.depthStencilAttachment.stencilLoadOp;
-    }
+    const auto preserved = key.native_attachments();
     VkSubpassDescription subpass{};
     subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
     subpass.colorAttachmentCount = (uint32_t)colorRefs.size();
@@ -1193,10 +1200,8 @@ bool DynamicRenderingModule::on_cmd_begin_rendering(
     struct ThreadScratchBuffers {
         DynamicRenderPassKey rpKey;
         FramebufferKey fbKey;
-        std::vector<VkAttachmentDescription> attachments;
         std::vector<VkAttachmentReference> colorRefs;
         std::vector<VkAttachmentReference> resolveRefs;
-        std::vector<VkImageView> fbViews;
         std::vector<VkClearValue> clearValues;
 
         void clear() {
@@ -1207,10 +1212,8 @@ bool DynamicRenderingModule::on_cmd_begin_rendering(
             rpKey.resolveAttachmentCount = 0;
             rpKey.resolveAttachments.clear();
             fbKey.views.clear();
-            attachments.clear();
             colorRefs.clear();
             resolveRefs.clear();
-            fbViews.clear();
             clearValues.clear();
         }
     };
@@ -1223,20 +1226,16 @@ bool DynamicRenderingModule::on_cmd_begin_rendering(
     FramebufferKey& fbKey = scratch.fbKey;
     fbKey.device = device;
 
-    std::vector<VkAttachmentDescription>& attachments = scratch.attachments;
-    attachments.reserve(maxAttCount);
-
     std::vector<VkAttachmentReference>& colorRefs = scratch.colorRefs;
     colorRefs.reserve(colorCount);
 
     std::vector<VkAttachmentReference>& resolveRefs = scratch.resolveRefs;
     VkAttachmentReference depthRef{};
 
-    std::vector<VkImageView>& fbViews = scratch.fbViews;
+    std::vector<VkImageView>& fbViews = fbKey.views;
     fbViews.reserve(maxAttCount);
 
     std::vector<VkClearValue>& clearValues = scratch.clearValues;
-    clearValues.reserve(maxAttCount);
 
     VkImageView dsView = VK_NULL_HANDLE;
     if (pRenderingInfo->pDepthAttachment && pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE) {
@@ -1256,13 +1255,19 @@ bool DynamicRenderingModule::on_cmd_begin_rendering(
         resolveRefs.reserve(colorCount);
     }
     const auto volume_view = [&](VkImageView handle) {
+        if (!handle) return false;
         const auto view = vkfix::MultiviewAttachments::get().acquire_view(device,handle);
         return view && view->image() && view->image()->emulated_attachment;
     };
-    bool volumeAttachments = volume_view(dsView);
-    for (uint32_t i = 0; i < colorCount; ++i)
-        volumeAttachments |= volume_view(pRenderingInfo->pColorAttachments[i].imageView) ||
-            volume_view(pRenderingInfo->pColorAttachments[i].resolveImageView);
+    bool volumeAttachments = false;
+    // ImageResources only creates emulated volume attachments without native maintenance1.
+    if (!(policy.native_routes & vkfix::NativeMaintenance1)) {
+        volumeAttachments = volume_view(dsView);
+        for (uint32_t i = 0; i < colorCount && !volumeAttachments; ++i) {
+            const auto& attachment = pRenderingInfo->pColorAttachments[i];
+            volumeAttachments = volume_view(attachment.imageView) || volume_view(attachment.resolveImageView);
+        }
+    }
     const bool capturePass = volumeAttachments || (pRenderingInfo->viewMask && softwareMultiview);
 
     // Acquire lock once for view metadata and cache lookups (concurrent multi-thread read)
@@ -1301,24 +1306,16 @@ bool DynamicRenderingModule::on_cmd_begin_rendering(
             rpKey.colorAttachments.push_back(aDesc);
             ++rpKey.colorAttachmentCount;
 
-            VkAttachmentDescription vkDesc{};
-            vkDesc.format = aDesc.format;
-            vkDesc.samples = aDesc.samples;
-            vkDesc.loadOp = aDesc.loadOp;
-            vkDesc.storeOp = aDesc.storeOp;
-            vkDesc.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-            vkDesc.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-            vkDesc.initialLayout = aDesc.initialLayout;
-            vkDesc.finalLayout = aDesc.finalLayout;
-
             VkAttachmentReference ref{};
-            ref.attachment = (uint32_t) attachments.size();
+            ref.attachment = (uint32_t) fbViews.size();
             ref.layout = aDesc.refLayout;
 
-            attachments.push_back(vkDesc);
             colorRefs.push_back(ref);
             fbViews.push_back(att.imageView);
-            clearValues.push_back(att.clearValue);
+            if (att.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+                clearValues.resize(ref.attachment);
+                clearValues.push_back(att.clearValue);
+            }
         } else {
             DynamicRenderPassKey::AttachmentDesc aDesc;
             aDesc.format = VK_FORMAT_UNDEFINED;
@@ -1366,32 +1363,20 @@ bool DynamicRenderingModule::on_cmd_begin_rendering(
                            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : dsDesc.initialLayout;
         dsDesc.finalLayout = dsDesc.refLayout;
 
-        VkAttachmentDescription vkDesc{};
-        vkDesc.format = dsDesc.format;
-        vkDesc.samples = dsDesc.samples;
-        vkDesc.loadOp = dsDesc.loadOp;
-        vkDesc.storeOp = dsDesc.storeOp;
-        vkDesc.stencilLoadOp = dsDesc.stencilLoadOp;
-        vkDesc.stencilStoreOp = dsDesc.stencilStoreOp;
-        vkDesc.initialLayout = dsDesc.initialLayout;
-        vkDesc.finalLayout = dsDesc.finalLayout;
-
-        depthRef.attachment = (uint32_t) attachments.size();
+        depthRef.attachment = (uint32_t) fbViews.size();
         depthRef.layout = dsDesc.refLayout;
 
-        attachments.push_back(vkDesc);
         fbViews.push_back(dsView);
 
-        VkClearValue dsClear{};
-        if (pRenderingInfo->pDepthAttachment) {
-            dsClear.depthStencil.depth = pRenderingInfo->pDepthAttachment->clearValue.depthStencil.depth;
+        if (dsDesc.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR || dsDesc.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+            VkClearValue dsClear{};
+            if (dsDesc.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+                dsClear.depthStencil.depth = pRenderingInfo->pDepthAttachment->clearValue.depthStencil.depth;
+            if (dsDesc.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+                dsClear.depthStencil.stencil = pRenderingInfo->pStencilAttachment->clearValue.depthStencil.stencil;
+            clearValues.resize(depthRef.attachment);
+            clearValues.push_back(dsClear);
         }
-        if (pRenderingInfo->pStencilAttachment) {
-            dsClear.depthStencil.stencil = pRenderingInfo->pStencilAttachment->clearValue.depthStencil.stencil;
-        } else if (pRenderingInfo->pDepthAttachment) {
-            dsClear.depthStencil.stencil = pRenderingInfo->pDepthAttachment->clearValue.depthStencil.stencil;
-        }
-        clearValues.push_back(dsClear);
     }
 
     // 3. Resolve Attachments
@@ -1422,24 +1407,12 @@ bool DynamicRenderingModule::on_cmd_begin_rendering(
                 rpKey.resolveAttachments.push_back(rDesc);
                 ++rpKey.resolveAttachmentCount;
 
-                VkAttachmentDescription vkDesc{};
-                vkDesc.format = rDesc.format;
-                vkDesc.samples = rDesc.samples;
-                vkDesc.loadOp = rDesc.loadOp;
-                vkDesc.storeOp = rDesc.storeOp;
-                vkDesc.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-                vkDesc.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-                vkDesc.initialLayout = rDesc.initialLayout;
-                vkDesc.finalLayout = rDesc.finalLayout;
-
                 VkAttachmentReference ref{};
-                ref.attachment = (uint32_t) attachments.size();
+                ref.attachment = (uint32_t) fbViews.size();
                 ref.layout = rDesc.refLayout;
 
-                attachments.push_back(vkDesc);
                 resolveRefs.push_back(ref);
                 fbViews.push_back(att.resolveImageView);
-                clearValues.push_back(VkClearValue{});
             } else {
                 VkAttachmentReference ref{};
                 ref.attachment = VK_ATTACHMENT_UNUSED;
@@ -1484,14 +1457,12 @@ bool DynamicRenderingModule::on_cmd_begin_rendering(
     auto rpIt = m_dynamic_rp_cache.find(rpKey);
     if (rpIt != m_dynamic_rp_cache.end()) renderPass = rpIt->second;
 
+    fbKey.width = fb_w;
+    fbKey.height = fb_h;
+    fbKey.layers = fb_layers;
     VkFramebuffer framebuffer = VK_NULL_HANDLE;
     if (renderPass != VK_NULL_HANDLE) {
         fbKey.renderPass = renderPass;
-        fbKey.viewCount = (uint32_t)fbViews.size();
-        fbKey.views = fbViews;
-        fbKey.width = fb_w;
-        fbKey.height = fb_h;
-        fbKey.layers = fb_layers;
 
         auto fbIt = m_framebuffer_cache.find(fbKey);
         if (fbIt != m_framebuffer_cache.end()) framebuffer = fbIt->second;
@@ -1499,9 +1470,11 @@ bool DynamicRenderingModule::on_cmd_begin_rendering(
 
     // Only ordinary inline, single-sample STORE scopes are safe to split.
     // Preserve query/transform-feedback scopes and caller-owned resolve work.
-    bool tilerEligible = !volumeAttachments && m_tiler_devices.count((uint64_t)(uintptr_t)device) &&
+    const bool trackTiler = m_has_tiler_guard.load(std::memory_order_acquire) &&
+        m_tiler_devices.count((uint64_t)(uintptr_t)device) != 0;
+    bool tilerEligible = trackTiler && !volumeAttachments &&
         !pRenderingInfo->flags && !pRenderingInfo->pNext && !pRenderingInfo->viewMask &&
-        !attachments.empty();
+        !fbViews.empty();
     auto storable = [&](const VkRenderingAttachmentInfo* attachment) {
         if (!attachment || !attachment->imageView) return true;
         auto view = m_image_views.find(vkfix::DeviceObjectKey::make(device, attachment->imageView));
@@ -1516,63 +1489,33 @@ bool DynamicRenderingModule::on_cmd_begin_rendering(
         tilerEligible = storable(&pRenderingInfo->pColorAttachments[i]);
     tilerEligible = tilerEligible && storable(pRenderingInfo->pDepthAttachment) &&
         storable(pRenderingInfo->pStencilAttachment);
-    {
+    if (tilerEligible) {
         std::lock_guard<std::mutex> cmdLock(m_cmd_mutex);
-        tilerEligible = tilerEligible && m_primary_commands.count((uint64_t)(uintptr_t)commandBuffer);
+        tilerEligible = m_primary_commands.count((uint64_t)(uintptr_t)commandBuffer) != 0;
     }
     readLock.unlock();
     VkRenderPass continuation = VK_NULL_HANDLE;
     if (tilerEligible) {
         const auto& dt = LayerManager::get().get_dispatch_table(device);
         if (dt.CmdBeginRenderPass && dt.CmdEndRenderPass && dt.CmdPipelineBarrier)
-            continuation = continuation_render_pass(device, rpKey, attachments, colorRefs,
+            continuation = continuation_render_pass(device, rpKey, colorRefs,
                 dsView != VK_NULL_HANDLE ? &depthRef : nullptr, *pRenderingInfo);
     }
 
-    // Fast-path: both renderPass and framebuffer already cached (common runtime hot path)
-    if (__builtin_expect(renderPass != VK_NULL_HANDLE && framebuffer != VK_NULL_HANDLE, 1)) {
-        {
-            std::lock_guard<std::mutex> cmdLock(m_cmd_mutex);
-            auto& state = m_cmd_rendering_states[(uint64_t)(uintptr_t)commandBuffer];
-            state.device = device;
-            state.is_rendering = true;
-            state.legacy = false;
-            state.activeRenderPass = renderPass;
-            state.activeFramebuffer = framebuffer;
-            state.continuation = continuation;
-            state.renderArea = clampedRenderArea;
-            state.attachmentViews.clear();
-            state.budget = {};
-        }
-
-        VkRenderPassBeginInfo beginInfo{};
-        beginInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-        beginInfo.renderPass = renderPass;
-        beginInfo.framebuffer = framebuffer;
-        beginInfo.renderArea = clampedRenderArea;
-        beginInfo.clearValueCount = (uint32_t) clearValues.size();
-        beginInfo.pClearValues = clearValues.empty() ? NULL : clearValues.data();
-
-        VkSubpassContents contents = (pRenderingInfo->flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT_KHR) ?
-            VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS : VK_SUBPASS_CONTENTS_INLINE;
-
-        const auto& dt = LayerManager::get().get_dispatch_table(device);
-        if (capturePass && vkfix::MultiviewCommands::get().begin_pass(commandBuffer, &beginInfo, contents)) {
-            return true;
-        } else if (dt.CmdBeginRenderPass) {
-            dt.CmdBeginRenderPass(commandBuffer, &beginInfo, contents);
-        } else {
-            PFN_vkCmdBeginRenderPass real_begin_rp = (PFN_vkCmdBeginRenderPass)
-                get_real_proc(get_last_instance(), device, "vkCmdBeginRenderPass");
-            if (!real_begin_rp) return false;
-            real_begin_rp(commandBuffer, &beginInfo, contents);
-        }
-
-        LOG_OPT_DEBUG("DynamicRendering: emulated vkCmdBeginRenderingKHR for cmd %p (fast path)", commandBuffer);
-        return true;
-    }
-
-    // Cold path: creation uses the same continuation and attachment policy.
+    const auto rememberTilerScope = [&] {
+        if (!trackTiler) return;
+        std::lock_guard<std::mutex> cmdLock(m_cmd_mutex);
+        auto& state = m_cmd_rendering_states[(uint64_t)(uintptr_t)commandBuffer];
+        state.device = device;
+        state.is_rendering = true;
+        state.legacy = false;
+        state.activeRenderPass = renderPass;
+        state.activeFramebuffer = framebuffer;
+        state.continuation = continuation;
+        state.renderArea = clampedRenderArea;
+        state.attachmentViews.clear();
+        state.budget = {};
+    };
 
     if (renderPass == VK_NULL_HANDLE) {
         VkSubpassDescription subpass{};
@@ -1582,6 +1525,7 @@ bool DynamicRenderingModule::on_cmd_begin_rendering(
         subpass.pDepthStencilAttachment = (dsView != VK_NULL_HANDLE) ? &depthRef : NULL;
         subpass.pResolveAttachments = has_resolves ? resolveRefs.data() : NULL;
 
+        const auto attachments = rpKey.native_attachments();
         VkRenderPassCreateInfo rpInfo{};
         rpInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
         rpInfo.attachmentCount = (uint32_t) attachments.size();
@@ -1619,11 +1563,6 @@ bool DynamicRenderingModule::on_cmd_begin_rendering(
 
     if (framebuffer == VK_NULL_HANDLE) {
         fbKey.renderPass = renderPass;
-        fbKey.viewCount = (uint32_t)fbViews.size();
-        fbKey.views = fbViews;
-        fbKey.width = fb_w;
-        fbKey.height = fb_h;
-        fbKey.layers = fb_layers;
 
         {
             std::shared_lock<std::shared_mutex> checkLock(m_rw_mutex);
@@ -1676,8 +1615,7 @@ bool DynamicRenderingModule::on_cmd_begin_rendering(
                 } else {
                     m_device_resources[(uint64_t)(uintptr_t)device].framebuffers.insert(framebuffer);
                     vku::set_object_name(device, VK_OBJECT_TYPE_FRAMEBUFFER, (uint64_t)framebuffer, "[VulkanFix] DynamicRendering Framebuffer");
-                    for (uint32_t i = 0; i < fbKey.viewCount; ++i) {
-                        VkImageView v = fbKey.views[i];
+                    for (VkImageView v : fbKey.views) {
                         if (v != VK_NULL_HANDLE) {
                             m_image_view_to_framebuffers[vkfix::DeviceObjectKey::make(device, v)].insert(fbKey);
                         }
@@ -1716,19 +1654,7 @@ bool DynamicRenderingModule::on_cmd_begin_rendering(
         real_begin_rp(commandBuffer, &beginInfo, contents);
     }
 
-    {
-        std::lock_guard<std::mutex> cmdLock(m_cmd_mutex);
-        auto& state = m_cmd_rendering_states[(uint64_t)(uintptr_t)commandBuffer];
-        state.device = device;
-        state.is_rendering = true;
-        state.legacy = false;
-        state.activeRenderPass = renderPass;
-        state.activeFramebuffer = framebuffer;
-        state.continuation = continuation;
-        state.renderArea = clampedRenderArea;
-        state.attachmentViews.clear();
-        state.budget = {};
-    }
+    rememberTilerScope();
 
     LOG_OPT_DEBUG("DynamicRendering: emulated vkCmdBeginRenderingKHR for cmd %p", commandBuffer);
     return true;
@@ -1756,7 +1682,7 @@ bool DynamicRenderingModule::on_cmd_end_rendering(VkCommandBuffer commandBuffer)
     }
     vku::cmd_end_label(commandBuffer);
 
-    {
+    if (m_has_tiler_guard.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> cmdLock(m_cmd_mutex);
         auto it = m_cmd_rendering_states.find((uint64_t)(uintptr_t)commandBuffer);
         if (it != m_cmd_rendering_states.end()) it->second.is_rendering = false;

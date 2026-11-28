@@ -31,6 +31,7 @@ struct Begin {
     VkRenderPass pass;
     VkFramebuffer framebuffer;
     uint32_t clears;
+    VkClearValue lastClear;
 };
 std::vector<Begin> begins;
 std::string events;
@@ -101,7 +102,8 @@ VKAPI_ATTR void VKAPI_CALL begin_pass(VkCommandBuffer, const VkRenderPassBeginIn
     scopes_valid &= !in_pass;
     in_pass = true;
     events += 'B';
-    begins.push_back({info->renderPass, info->framebuffer, info->clearValueCount});
+    begins.push_back({info->renderPass, info->framebuffer, info->clearValueCount,
+                      info->clearValueCount ? info->pClearValues[info->clearValueCount - 1] : VkClearValue{}});
 }
 VKAPI_ATTR void VKAPI_CALL end_pass(VkCommandBuffer) {
     scopes_valid &= in_pass;
@@ -510,6 +512,24 @@ void run_dynamic_rendering_lifetime_regressions(void (*check)(bool, const char *
     module.on_cmd_begin_rendering(secondCommand, &rendering);
     module.on_cmd_end_rendering(secondCommand);
     check(begins.back().pass == secondPass, "surviving device retains its live rendering cache");
+    color.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    module.on_cmd_begin_rendering(secondCommand, &rendering);
+    module.on_cmd_end_rendering(secondCommand);
+    check(begins.back().clears == 0, "LOAD-only dynamic rendering forwards no clear values");
+    VkRenderingAttachmentInfo depthClear{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    depthClear.imageView = make_view(secondDevice, 0x91900, VK_FORMAT_D32_SFLOAT);
+    depthClear.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    depthClear.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    depthClear.clearValue.depthStencil.depth = 0.375f;
+    rendering.pDepthAttachment = &depthClear;
+    module.on_cmd_begin_rendering(secondCommand, &rendering);
+    module.on_cmd_end_rendering(secondCommand);
+    check(begins.back().clears == 2 && begins.back().lastClear.depthStencil.depth == 0.375f,
+          "a depth clear after a loaded color retains its native attachment index and value");
+    rendering.pDepthAttachment = nullptr;
+    color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    module.on_destroy_image_view(secondDevice, depthClear.imageView);
+    module.on_destroy_image(secondDevice, (VkImage)0x91900);
     module.on_destroy_image_view(secondDevice, color.imageView);
     module.on_destroy_image(secondDevice, (VkImage)0x90000);
 
