@@ -836,9 +836,14 @@ const VkRenderingInfo *VertexStoreEmulator::begin_rendering(VkCommandBuffer cmd,
         return info;
     c->active = true;
     auto &r = c->rendering;
+    // These scopes can never be split by draw(). Keep the application's store
+    // operations and avoid building a snapshot that replay cannot consume.
+    if (!c->primary || !c->compute_queue || info->pNext || info->flags || info->viewMask) {
+        r.supported = false;
+        return info;
+    }
     r = {};
     r.info = *info;
-    r.supported = !info->pNext && !info->flags && !info->viewMask;
     auto &d = impl->devices.at(c->device);
     auto attach = [&](VkRenderingAttachmentInfo &a) {
         r.supported &=

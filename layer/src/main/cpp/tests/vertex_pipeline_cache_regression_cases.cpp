@@ -94,6 +94,27 @@ void run_vertex_pipeline_cache_regressions(void (*check)(bool, const char*)) {
     auto app = (VkPipelineCache)uint64_t(0x123400006180);
     manager.init_device_dispatch_table(device);
     emulator.enable(device, physical);
+    {
+        VkCommandBuffer command = (VkCommandBuffer)(uintptr_t)0x616100;
+        VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        alloc.commandPool = (VkCommandPool)(uintptr_t)0x616200;
+        alloc.commandBufferCount = 1;
+        alloc.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+        emulator.allocate_commands(device, &alloc, &command);
+        VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        color.imageView = (VkImageView)(uintptr_t)0x616300;
+        color.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        rendering.layerCount = 1;
+        rendering.renderArea.extent = {1, 1};
+        rendering.colorAttachmentCount = 1;
+        rendering.pColorAttachments = &color;
+        const auto* forwarded = emulator.begin_rendering(command, &rendering);
+        check(forwarded == &rendering && forwarded->pColorAttachments->storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE,
+              "a secondary command buffer keeps its discard store operation without a vertex replay snapshot");
+        emulator.end_rendering(command);
+        emulator.free_commands(device, 1, &command);
+    }
     auto state = PipelineCacheManagerTest::install(device, disk);
     VkDescriptorSetLayout set = (VkDescriptorSetLayout)uint64_t(0x619000);
     VkDescriptorSetLayoutCreateInfo set_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
