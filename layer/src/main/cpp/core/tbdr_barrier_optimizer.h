@@ -10,7 +10,8 @@
 #include <vulkan/vulkan.h>
 
 /**
- * Removes exact adjacent duplicate barriers when no action intervenes.
+ * Removes duplicate barriers and adjacent graphics or transfer dependencies covered by
+ * a full device memory barrier when no action intervenes.
  * Execution scopes, access masks, ownership transfers, layout transitions and
  * extension chains are preserved. Access masks alone cannot prove that a
  * barrier has no execution effect, or justify narrowing its stage masks.
@@ -34,7 +35,7 @@ class TBDRBarrierOptimizer {
     };
 
     // Optimize VkDependencyInfo for vkCmdPipelineBarrier2.
-    // Returns false only for an exact adjacent duplicate with no intervening action.
+    // Returns false when the preceding barrier already provides the dependency.
     // Returns true if the barrier should proceed, populating outOptimized and storage.
     bool optimize_dependency_info(VkCommandBuffer cmd, const VkDependencyInfo *pSrc,
                                   VkDependencyInfo &outOptimized, ScratchStorage2 &storage);
@@ -50,10 +51,9 @@ class TBDRBarrierOptimizer {
 
     struct CmdTracker {
         std::vector<uint64_t> signature;
-        std::atomic<bool> hadAction{false};
+        bool full_device_memory = false;
+        std::atomic<bool> hasLastBarrier{false};
         std::atomic<bool> valid{true};
-        std::atomic<uint32_t> generation{1};
-        bool hasLastBarrier = false;
     };
 
     // High-frequency action notification (called on draw, dispatch, copy, clear, blit)
@@ -61,20 +61,7 @@ class TBDRBarrierOptimizer {
     inline void on_cmd_action(VkCommandBuffer cmd) {
         if (!is_enabled() || cmd == VK_NULL_HANDLE)
             return;
-        thread_local VkCommandBuffer t_cached_cmd = VK_NULL_HANDLE;
-        thread_local std::shared_ptr<CmdTracker> t_cached_tracker;
-        thread_local uint32_t t_cached_gen = 0;
-
-        if (__builtin_expect(cmd == t_cached_cmd && t_cached_tracker &&
-                                 t_cached_tracker->valid.load(std::memory_order_relaxed) &&
-                                 t_cached_tracker->generation.load(std::memory_order_relaxed) ==
-                                     t_cached_gen,
-                             1)) {
-            t_cached_tracker->hadAction.store(true, std::memory_order_relaxed);
-            return;
-        }
-
-        notify_action_slow(cmd, t_cached_cmd, t_cached_tracker, t_cached_gen);
+        invalidate(cmd);
     }
 
     // Command buffer lifecycle hooks
@@ -107,18 +94,40 @@ class TBDRBarrierOptimizer {
     TBDRBarrierOptimizer();
     ~TBDRBarrierOptimizer() = default;
 
-    void notify_action_slow(VkCommandBuffer cmd, VkCommandBuffer &out_cached_cmd,
-                            std::shared_ptr<CmdTracker> &out_cached_tracker,
-                            uint32_t &out_cached_gen);
-    CmdTracker &get_or_create_tracker(VkCommandBuffer cmd);
-    void invalidate(VkCommandBuffer cmd);
-    bool retain_barrier(VkCommandBuffer cmd, std::vector<uint64_t> &signature);
+    struct TrackerCache {
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        std::shared_ptr<CmdTracker> tracker;
+        uint64_t creation_epoch = 0;
+    };
+    static TrackerCache &local_cache() {
+        thread_local TrackerCache cache;
+        return cache;
+    }
+    const std::shared_ptr<CmdTracker> &get_or_create_tracker(VkCommandBuffer cmd);
+    void invalidate_slow(VkCommandBuffer cmd, TrackerCache &cache);
+    void invalidate(VkCommandBuffer cmd) {
+        auto &cache = local_cache();
+        if (cmd == cache.cmd) {
+            if (cache.tracker && cache.tracker->valid.load(std::memory_order_relaxed)) {
+                cache.tracker->hasLastBarrier.store(false, std::memory_order_relaxed);
+                return;
+            }
+            if (!cache.tracker && cache.creation_epoch == m_creation_epoch.load(std::memory_order_acquire))
+                return;
+        }
+        invalidate_slow(cmd, cache);
+    }
+    enum class MemoryScope { Other, FullDevice, CoveredDeviceCommands };
+    static MemoryScope memory_scope(VkPipelineStageFlags2 src, VkAccessFlags2 src_access,
+                                    VkPipelineStageFlags2 dst, VkAccessFlags2 dst_access);
+    bool retain_barrier(VkCommandBuffer cmd, std::vector<uint64_t> &signature, MemoryScope scope);
 
     std::atomic<bool> m_enabled{false};
     std::atomic<bool> m_tracking_complete{true};
     std::atomic<bool> m_dedup_consecutive{false};
 
     mutable std::mutex m_tracker_mutex;
+    std::atomic<uint64_t> m_creation_epoch{0};
     std::unordered_map<uint64_t, std::shared_ptr<CmdTracker>> m_trackers;
 
     std::atomic<uint64_t> m_stat_total{0};

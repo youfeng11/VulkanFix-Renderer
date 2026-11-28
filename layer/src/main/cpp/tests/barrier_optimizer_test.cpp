@@ -31,10 +31,61 @@ int main() {
               memory.dstStageMask == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
           "access masks never narrow ALL_COMMANDS execution scopes");
     check(!send(), "exact adjacent duplicate barriers are eliminated");
+    const auto original = memory;
+    memory.srcAccessMask = memory.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    check(send(), "a full device memory barrier reaches the driver");
+    memory.srcStageMask |= VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+    memory.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    memory.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    memory.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    check(!send(), "a preceding full device barrier covers an adjacent copy dependency");
+    opt.on_cmd_action(cmd);
+    check(send(), "a copy or clear invalidates full device barrier coverage");
+    opt.on_cmd_reset(cmd);
+    VkMemoryBarrier full{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    full.srcAccessMask = full.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    const VkMemoryBarrier* full_ptr = &full;
+    VkPipelineStageFlags all_src = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, all_dst = all_src;
+    VkDependencyFlags global = 0;
+    uint32_t one = 1, zero = 0;
+    const VkBufferMemoryBarrier* no_buffers = nullptr;
+    const VkImageMemoryBarrier* no_images = nullptr;
+    TBDRBarrierOptimizer::ScratchStorage1 legacy_full;
+    auto send_full = [&] { return opt.optimize_pipeline_barrier1(cmd, all_src, all_dst, global,
+        one, full_ptr, zero, no_buffers, zero, no_images, legacy_full); };
+    check(send_full() && !send(), "legacy full barrier covers an adjacent synchronization2 transfer");
+    const auto transfer_dependency = memory;
+    memory.dstStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+    memory.dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                           VK_ACCESS_2_SHADER_READ_BIT;
+    check(!send(), "full device barrier also covers the next graphics dependency before any work");
+    opt.on_cmd_action(cmd);
+    check(send(), "drawing between barriers requires a fresh graphics dependency");
+    check(send_full(), "restore full dependency before testing host scope");
+    memory = transfer_dependency;
+    memory.srcStageMask |= VK_PIPELINE_STAGE_2_HOST_BIT;
+    check(send(), "host operations are outside device-only coverage");
+    memory.srcStageMask &= ~VK_PIPELINE_STAGE_2_HOST_BIT;
+    info.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+    check(send_full() && send(), "region-scoped transfer barriers retain their own dependency");
+    info.dependencyFlags = 0;
+    memory = original;
     opt.on_cmd_action(cmd);
     check(send(), "an intervening GPU action retains a repeated barrier");
     opt.on_cmd_reset(cmd);
     check(send(), "recording reset discards the previous barrier signature");
+    opt.on_cmd_action(cmd); // Keep this thread's tracker reference across a rerecord on another thread.
+    bool new_recording_ok = false;
+    std::thread rerecord([&] {
+        opt.on_cmd_begin(cmd);
+        TBDRBarrierOptimizer::ScratchStorage2 scratch;
+        VkDependencyInfo forwarded{};
+        new_recording_ok = opt.optimize_dependency_info(cmd, &info, forwarded, scratch);
+    });
+    rerecord.join();
+    opt.on_cmd_action(cmd);
+    check(new_recording_ok && send() && !send(),
+          "cached action after cross-thread rerecord invalidates the new recording's barrier");
     info.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
     check(send(), "dependency flags participate in exact equality");
     opt.on_cmd_begin(cmd);
@@ -188,6 +239,17 @@ int main() {
           "native fixed-function state lookups preserve exact adjacent barrier dedup");
     opt.on_cmd_action(cmd);
     check(send(), "draws after native state changes still require the following barrier");
+    opt.on_cmd_free(cmd);
+    opt.on_cmd_action(cmd); // Cache the absence of a retained barrier.
+    std::thread first_barrier([&] {
+        TBDRBarrierOptimizer::ScratchStorage2 scratch;
+        VkDependencyInfo forwarded{};
+        opt.optimize_dependency_info(cmd, &info, forwarded, scratch);
+    });
+    first_barrier.join();
+    opt.on_cmd_action(cmd);
+    check(send() && !send(),
+          "an action sees a first barrier retained by another thread after a cached miss");
     opt.on_cmd_free(cmd);
     opt.on_untracked_command("vkCmdSetEvent");
     opt.set_enabled(true);

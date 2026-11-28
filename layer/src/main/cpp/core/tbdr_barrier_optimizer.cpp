@@ -57,13 +57,13 @@ TBDRBarrierOptimizer::TBDRBarrierOptimizer() {
     m_enabled.store(option(v, true), std::memory_order_relaxed);
     m_dedup_consecutive.store(option(getenv("VULKAN_FIX_BARRIER_DEDUP"), true),
                               std::memory_order_relaxed);
-    LOGI("TBDRBarrierOptimizer: %s (exact adjacent dedup; synchronization scopes preserved)",
+    LOGI("TBDRBarrierOptimizer: %s (adjacent barrier coverage)",
          is_enabled() ? "ENABLED" : "disabled");
 }
 void TBDRBarrierOptimizer::set_enabled(bool enabled) {
     std::lock_guard<std::mutex> lock(m_tracker_mutex);
     for (auto &e : m_trackers) {
-        e.second->hasLastBarrier = false;
+        e.second->hasLastBarrier.store(false, std::memory_order_relaxed);
         e.second->signature.clear();
     }
     m_enabled.store(enabled, std::memory_order_relaxed);
@@ -82,42 +82,39 @@ void TBDRBarrierOptimizer::maybe_log_stats() {
     if (total < previous + 1024 ||
         !last.compare_exchange_strong(previous, total, std::memory_order_relaxed))
         return;
-    LOGI("TBDR stats: total=%llu exactDuplicates=%llu (stages/access/ownership preserved)",
+    LOGI("TBDR stats: total=%llu eliminated=%llu (stages/access/ownership preserved)",
          (unsigned long long)total,
          (unsigned long long)m_stat_eliminated.load(std::memory_order_relaxed));
 }
-TBDRBarrierOptimizer::CmdTracker &TBDRBarrierOptimizer::get_or_create_tracker(VkCommandBuffer cmd) {
+const std::shared_ptr<TBDRBarrierOptimizer::CmdTracker> &
+TBDRBarrierOptimizer::get_or_create_tracker(VkCommandBuffer cmd) {
     auto key = (uint64_t)(uintptr_t)cmd;
     auto it = m_trackers.find(key);
     if (it != m_trackers.end())
-        return *it->second;
-    auto tracker = std::make_shared<CmdTracker>();
-    m_trackers.emplace(key, tracker);
-    return *tracker;
+        return it->second;
+    auto inserted = m_trackers.emplace(key, std::make_shared<CmdTracker>()).first;
+    m_creation_epoch.fetch_add(1, std::memory_order_release);
+    return inserted->second;
 }
-void TBDRBarrierOptimizer::notify_action_slow(VkCommandBuffer cmd, VkCommandBuffer &cached_cmd,
-                                              std::shared_ptr<CmdTracker> &cached_tracker,
-                                              uint32_t &cached_gen) {
-    try {
-        std::lock_guard<std::mutex> lock(m_tracker_mutex);
-        auto &tracker = get_or_create_tracker(cmd);
-        tracker.hadAction.store(true, std::memory_order_relaxed);
-        cached_cmd = cmd;
-        cached_tracker = m_trackers.at((uint64_t)(uintptr_t)cmd);
-        cached_gen = tracker.generation.load(std::memory_order_relaxed);
-    } catch (const std::bad_alloc &) {
-        m_enabled.store(false, std::memory_order_relaxed);
-        cached_tracker.reset();
+void TBDRBarrierOptimizer::invalidate_slow(VkCommandBuffer cmd, TrackerCache &cache) {
+    std::lock_guard<std::mutex> lock(m_tracker_mutex);
+    const auto it = m_trackers.find((uint64_t)(uintptr_t)cmd);
+    cache.cmd = cmd;
+    if (it == m_trackers.end()) {
+        cache.tracker.reset();
+        // A barrier recorded on another thread may create the missing tracker.
+        cache.creation_epoch = m_creation_epoch.load(std::memory_order_relaxed);
+        return;
     }
+    cache.tracker = it->second;
+    cache.tracker->hasLastBarrier.store(false, std::memory_order_relaxed);
 }
 void TBDRBarrierOptimizer::on_cmd_begin(VkCommandBuffer cmd) {
     std::lock_guard<std::mutex> lock(m_tracker_mutex);
     auto it = m_trackers.find((uint64_t)(uintptr_t)cmd);
     if (it != m_trackers.end()) {
-        it->second->hasLastBarrier = false;
+        it->second->hasLastBarrier.store(false, std::memory_order_relaxed);
         it->second->signature.clear();
-        it->second->hadAction.store(false, std::memory_order_relaxed);
-        it->second->generation.fetch_add(1, std::memory_order_relaxed);
     }
 }
 void TBDRBarrierOptimizer::on_cmd_reset(VkCommandBuffer cmd) {
@@ -128,29 +125,57 @@ void TBDRBarrierOptimizer::on_cmd_free(VkCommandBuffer cmd) {
     auto it = m_trackers.find((uint64_t)(uintptr_t)cmd);
     if (it != m_trackers.end()) {
         it->second->valid.store(false, std::memory_order_relaxed);
-        it->second->hasLastBarrier = false;
+        it->second->hasLastBarrier.store(false, std::memory_order_relaxed);
         // TLS holds ownership until it observes invalidation; raw pointers into
         // a bounded retirement list can become dangling after command churn.
         m_trackers.erase(it);
     }
 }
-void TBDRBarrierOptimizer::invalidate(VkCommandBuffer cmd) {
-    std::lock_guard<std::mutex> lock(m_tracker_mutex);
-    auto it = m_trackers.find((uint64_t)(uintptr_t)cmd);
-    if (it != m_trackers.end())
-        it->second->hasLastBarrier = false;
+TBDRBarrierOptimizer::MemoryScope TBDRBarrierOptimizer::memory_scope(
+    VkPipelineStageFlags2 src, VkAccessFlags2 src_access, VkPipelineStageFlags2 dst,
+    VkAccessFlags2 dst_access) {
+    constexpr auto all_access = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    if (src == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT && dst == src &&
+        src_access == all_access && dst_access == all_access)
+        return MemoryScope::FullDevice;
+    constexpr auto transfer = VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT |
+        VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT;
+    constexpr auto producers = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+        VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | transfer;
+    constexpr auto device_writes = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    constexpr auto transfer_access = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    constexpr auto graphics = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+    constexpr auto graphics_access = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT |
+        VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
+        VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+        VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    if (src && !(src & ~producers) && !(src_access & ~device_writes) && dst &&
+        ((!(dst & ~transfer) && !(dst_access & ~transfer_access)) ||
+         (!(dst & ~graphics) && !(dst_access & ~graphics_access))))
+        return MemoryScope::CoveredDeviceCommands;
+    return MemoryScope::Other;
 }
-bool TBDRBarrierOptimizer::retain_barrier(VkCommandBuffer cmd, Signature &signature) {
+bool TBDRBarrierOptimizer::retain_barrier(VkCommandBuffer cmd, Signature &signature, MemoryScope scope) {
     std::lock_guard<std::mutex> lock(m_tracker_mutex);
-    auto &t = get_or_create_tracker(cmd);
-    bool duplicate = t.hasLastBarrier && !t.hadAction.load(std::memory_order_relaxed) &&
-                     t.signature == signature;
-    t.signature.swap(signature);
-    t.hasLastBarrier = true;
-    t.hadAction.store(false, std::memory_order_relaxed);
-    if (duplicate)
+    auto &cache = local_cache();
+    if (cache.cmd != cmd || !cache.tracker || !cache.tracker->valid.load(std::memory_order_relaxed)) {
+        cache.tracker = get_or_create_tracker(cmd);
+        cache.cmd = cmd;
+    }
+    auto &t = *cache.tracker;
+    if (t.hasLastBarrier.load(std::memory_order_relaxed) &&
+        (t.signature == signature || (t.full_device_memory && scope == MemoryScope::CoveredDeviceCommands))) {
         m_stat_eliminated.fetch_add(1, std::memory_order_relaxed);
-    return !duplicate;
+        return false;
+    }
+    t.signature.swap(signature);
+    t.full_device_memory = scope == MemoryScope::FullDevice;
+    t.hasLastBarrier.store(true, std::memory_order_relaxed);
+    return true;
 }
 bool TBDRBarrierOptimizer::optimize_dependency_info(VkCommandBuffer cmd,
                                                     const VkDependencyInfo *src,
@@ -196,7 +221,13 @@ bool TBDRBarrierOptimizer::optimize_dependency_info(VkCommandBuffer cmd,
             scope2(s, b);
             image_range(s, b);
         }
-        return retain_barrier(cmd, s);
+        auto scope = MemoryScope::Other;
+        if (!src->dependencyFlags && src->memoryBarrierCount == 1 &&
+            !src->bufferMemoryBarrierCount && !src->imageMemoryBarrierCount) {
+            const auto& b = src->pMemoryBarriers[0];
+            scope = memory_scope(b.srcStageMask, b.srcAccessMask, b.dstStageMask, b.dstAccessMask);
+        }
+        return retain_barrier(cmd, s, scope);
     } catch (const std::bad_alloc &) {
         return pass();
     }
@@ -240,7 +271,10 @@ bool TBDRBarrierOptimizer::optimize_pipeline_barrier1(
             append(s, {b.srcAccessMask, b.dstAccessMask});
             image_range(s, b);
         }
-        return retain_barrier(cmd, s);
+        auto scope = MemoryScope::Other;
+        if (!flags && mc == 1 && !bc && !ic)
+            scope = memory_scope(src, memory[0].srcAccessMask, dst, memory[0].dstAccessMask);
+        return retain_barrier(cmd, s, scope);
     } catch (const std::bad_alloc &) {
         return pass();
     }
