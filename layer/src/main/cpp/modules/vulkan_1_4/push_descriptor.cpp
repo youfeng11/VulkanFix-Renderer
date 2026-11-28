@@ -6,6 +6,7 @@
 #include "core/driver_trust.h"
 #include "core/native_instance_state.h"
 #include <algorithm>
+#include <iterator>
 #include <numeric>
 #include <stdlib.h>
 #include <string.h>
@@ -395,22 +396,25 @@ void PushDescriptorModule::reset_cmd_pools(VkCommandBuffer cmd) {
     if (it == m_cmd_states.end())
         return;
 
-    const auto &dt = LayerManager::get().get_dispatch_table(it->second.device);
-    PFN_vkResetDescriptorPool real_reset_pool = dt.ResetDescriptorPool;
-    if (!real_reset_pool) {
-        real_reset_pool = (PFN_vkResetDescriptorPool)get_real_proc(
-            get_last_instance(), it->second.device, "vkResetDescriptorPool");
-    }
-    if (real_reset_pool) {
-        for (VkDescriptorPool pool : it->second.pools) {
-            real_reset_pool(it->second.device, pool, 0);
+    auto& state = it->second;
+    state.bindings.clear();
+    state.reset_batch();
+    state.error = VK_SUCCESS;
+    if (state.pools_to_reset) {
+        auto reset = LayerManager::get().get_dispatch_table(state.device).ResetDescriptorPool;
+        if (!reset)
+            reset = (PFN_vkResetDescriptorPool)get_real_proc(get_last_instance(), state.device,
+                                                             "vkResetDescriptorPool");
+        while (state.pools_to_reset) {
+            const auto pool = state.pools[state.pools_to_reset - 1];
+            state.error = reset ? reset(state.device, pool, 0) : VK_ERROR_INITIALIZATION_FAILED;
+            if (state.error != VK_SUCCESS)
+                return;
+            --state.pools_to_reset;
         }
     }
-    it->second.current_pool_idx = 0;
-    it->second.current_pool_allocated = 0;
-    it->second.reset_batch();
-    it->second.bindings.clear();
-    it->second.error = VK_SUCCESS;
+    state.current_pool_idx = 0;
+    state.current_pool_allocated = 0;
 }
 
 void PushDescriptorModule::on_pre_create_descriptor_update_template(
@@ -488,19 +492,36 @@ bool PushDescriptorModule::compatible(const std::shared_ptr<PipelineLayout> &a,
     return true;
 }
 
-void PushDescriptorModule::bind_state(CmdPushState &state, VkPipelineBindPoint point,
-                                      const std::shared_ptr<PipelineLayout> &layout, uint32_t set,
-                                      VkDescriptorSet snapshot) {
+VkDescriptorSet PushDescriptorModule::bind_state(CmdPushState &state, VkPipelineBindPoint point,
+                                                 const std::shared_ptr<PipelineLayout> &layout,
+                                                 uint32_t first, uint32_t count, VkDescriptorSet snapshot) {
     auto &slots = state.bindings[point];
-    auto previous = slots.find(set);
-    const bool disturb_higher =
-        previous != slots.end() && !compatible(previous->second.layout, layout, set);
-    for (auto &slot : slots) {
-        if ((slot.first < set && !compatible(slot.second.layout, layout, slot.first)) ||
-            (slot.first > set && disturb_higher))
-            slot.second = {layout, VK_NULL_HANDLE};
+    auto current = slots.lower_bound(first);
+    for (auto it = slots.begin(); it != current; ++it) {
+        if (!compatible(it->second.layout, layout, it->first))
+            it->second = {layout, VK_NULL_HANDLE};
     }
-    slots[set] = {layout, snapshot};
+
+    VkDescriptorSet inherited = VK_NULL_HANDLE;
+    bool disturb_higher = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto set = first + i;
+        if (current == slots.end() || current->first != set) {
+            slots.emplace_hint(current, set, CmdPushState::BoundSet{layout, snapshot});
+            continue;
+        }
+        // An incompatible replacement disturbs every subsequent old binding.
+        disturb_higher = disturb_higher || !compatible(current->second.layout, layout, set);
+        if (snapshot && !disturb_higher)
+            inherited = current->second.snapshot; // A push replaces exactly one set.
+        current->second = {layout, snapshot};
+        ++current;
+    }
+    if (disturb_higher) {
+        for (; current != slots.end(); ++current)
+            current->second = {layout, VK_NULL_HANDLE};
+    }
+    return inherited;
 }
 
 void PushDescriptorModule::on_cmd_bind_descriptor_sets(VkCommandBuffer cmd,
@@ -514,8 +535,7 @@ void PushDescriptorModule::on_cmd_bind_descriptor_sets(VkCommandBuffer cmd,
     std::lock_guard<std::mutex> lock(m_cmd_mutex);
     auto &state = m_cmd_states[(uint64_t)(uintptr_t)cmd];
     state.device = device;
-    for (uint32_t i = 0; i < count; ++i)
-        bind_state(state, point, layout, first + i, VK_NULL_HANDLE);
+    bind_state(state, point, layout, first, count, VK_NULL_HANDLE);
 }
 
 void PushDescriptorModule::on_reset_command_pool(VkDevice device, VkCommandPool pool) {
@@ -567,38 +587,49 @@ PushDescriptorModule::prepare_snapshot(VkDevice device, VkCommandBuffer cmd,
         return fail_recording(cmd, metadata->allocation_error != VK_SUCCESS
                                        ? metadata->allocation_error
                                        : VK_ERROR_FEATURE_NOT_PRESENT);
-    auto next = allocate_push_set(device, cmd, metadata);
-    if (!next)
-        return fail_recording(cmd, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-    std::vector<VkCopyDescriptorSet> copies;
+    VkDescriptorSet next, inherited;
     {
         std::lock_guard<std::mutex> lock(m_cmd_mutex);
         auto &state = m_cmd_states[(uint64_t)(uintptr_t)cmd];
-        auto &slots = state.bindings[point];
-        auto previous = slots.find(set);
-        if (previous != slots.end() && previous->second.snapshot &&
-            compatible(previous->second.layout, layout, set)) {
-            for (const auto &binding : metadata->bindings) {
-                if (!binding.descriptorCount ||
-                    (binding.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER &&
-                     binding.pImmutableSamplers))
-                    continue;
-                bool overwritten = false;
-                for (uint32_t i = 0; i < write_count; ++i)
-                    if (writes[i].dstBinding == binding.binding && writes[i].dstArrayElement == 0 &&
-                        writes[i].descriptorCount >= binding.descriptorCount)
-                        overwritten = true;
-                if (overwritten)
-                    continue;
-                VkCopyDescriptorSet copy{VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET};
-                copy.srcSet = previous->second.snapshot;
-                copy.dstSet = next;
-                copy.srcBinding = copy.dstBinding = binding.binding;
-                copy.descriptorCount = binding.descriptorCount;
-                copies.push_back(copy);
-            }
+        state.device = device;
+        if (state.error != VK_SUCCESS)
+            return VK_NULL_HANDLE;
+        next = allocate_push_set(state, metadata);
+        if (!next) {
+            state.error = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            return VK_NULL_HANDLE;
         }
-        bind_state(state, point, layout, set, next);
+        inherited = bind_state(state, point, layout, set, 1, next);
+    }
+    // Snapshot storage belongs to this command buffer; recording and resetting it
+    // are externally synchronized. Building copy ranges needs no module-wide lock.
+    std::vector<VkCopyDescriptorSet> copies;
+    if (inherited) {
+        uint32_t next_write = 0;
+        for (const auto &binding : metadata->bindings) {
+            if (!binding.descriptorCount ||
+                (binding.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER &&
+                 binding.pImmutableSamplers))
+                continue;
+            const auto covers_binding = [&](const VkWriteDescriptorSet &write) {
+                return write.dstBinding == binding.binding && write.dstArrayElement == 0 &&
+                       write.descriptorCount >= binding.descriptorCount;
+            };
+            // Ordered full writes match in one pass. Other orders and partial
+            // array updates still use the full coverage check.
+            if (next_write < write_count && covers_binding(writes[next_write])) {
+                ++next_write;
+                continue;
+            }
+            if (write_count && std::any_of(writes, writes + write_count, covers_binding))
+                continue;
+            VkCopyDescriptorSet copy{VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET};
+            copy.srcSet = inherited;
+            copy.dstSet = next;
+            copy.srcBinding = copy.dstBinding = binding.binding;
+            copy.descriptorCount = binding.descriptorCount;
+            copies.push_back(copy);
+        }
     }
     // A descriptor copy preserves even undefined descriptors without using the
     // referenced resources. Copy first, then overwrite this call's updates in
@@ -609,7 +640,8 @@ PushDescriptorModule::prepare_snapshot(VkDevice device, VkCommandBuffer cmd,
         if (!update)
             return fail_recording(cmd, VK_ERROR_FEATURE_NOT_PRESENT);
         update(device, 0, nullptr, uint32_t(copies.size()), copies.data());
-        m_inherited_snapshots.fetch_add(1, std::memory_order_relaxed);
+        if (is_debug_logging())
+            m_inherited_snapshots.fetch_add(1, std::memory_order_relaxed);
     }
     return next;
 }
@@ -634,7 +666,8 @@ VkDescriptorPool PushDescriptorModule::create_pool(VkDevice device, uint32_t max
 
     VkDescriptorPoolCreateInfo poolInfo{};
     poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    // All snapshots share the command buffer lifetime and are reset as a pool.
+    poolInfo.flags = 0;
     poolInfo.maxSets = maxSets;
     poolInfo.poolSizeCount = sizeof(poolSizes) / sizeof(poolSizes[0]);
     poolInfo.pPoolSizes = poolSizes;
@@ -651,20 +684,35 @@ VkDescriptorPool PushDescriptorModule::create_pool(VkDevice device, uint32_t max
 }
 
 VkDescriptorSet
-PushDescriptorModule::allocate_push_set(VkDevice device, VkCommandBuffer cmd,
+PushDescriptorModule::allocate_push_set(CmdPushState &state,
                                         const std::shared_ptr<SetLayout> &setLayout) {
-    std::lock_guard<std::mutex> lock(m_cmd_mutex);
-    CmdPushState &state = m_cmd_states[(uint64_t)(uintptr_t)cmd];
-    state.device = device;
+    const VkDevice device = state.device;
 
-    // Fast-path: return from pre-allocated batch if matching setLayout
-    if (__builtin_expect(
-            state.cached_layout == setLayout && state.cached_index < state.cached_count, 1)) {
-        return state.cached_sets[state.cached_index++];
+    // Only unissued sets can satisfy another push. Bound snapshots stay immutable.
+    auto& recent = state.batches[state.last_batch];
+    if (recent.layout == setLayout && recent.remaining)
+        return recent.sets[--recent.remaining];
+
+    const unsigned other_index = state.last_batch ^ 1u;
+    auto& other = state.batches[other_index];
+    if (other.layout == setLayout && other.remaining) {
+        state.last_batch = other_index;
+        return other.sets[--other.remaining];
     }
 
-    state.reset_batch();
-
+    // Retain unissued sets across layout switches until the recording is reset.
+    const unsigned refill = recent.remaining ? other_index : state.last_batch;
+    auto* batch = &state.batches[refill];
+    if (!state.extra_batches.empty()) {
+        auto it = state.extra_batches.find(setLayout.get());
+        if (it != state.extra_batches.end()) {
+            batch = &it->second;
+            if (batch->remaining)
+                return batch->sets[--batch->remaining];
+        }
+    }
+    if (batch->remaining)
+        batch = &state.extra_batches[setLayout.get()];
     const auto &dt = LayerManager::get().get_dispatch_table(device);
     PFN_vkAllocateDescriptorSets real_alloc = dt.AllocateDescriptorSets;
     if (!real_alloc) {
@@ -702,13 +750,17 @@ PushDescriptorModule::allocate_push_set(VkDevice device, VkCommandBuffer cmd,
         allocInfo.descriptorSetCount = batch_size;
         allocInfo.pSetLayouts = layouts;
 
-        VkResult res = real_alloc(device, &allocInfo, state.cached_sets);
+        VkDescriptorSet allocated[CmdPushState::BATCH_CAPACITY];
+        VkResult res = real_alloc(device, &allocInfo, allocated);
         if (res == VK_SUCCESS) {
-            state.cached_layout = setLayout;
-            state.cached_count = batch_size;
-            state.cached_index = 1;
+            std::copy_n(allocated, batch_size - 1, batch->sets);
+            batch->layout = setLayout;
+            batch->remaining = batch_size - 1;
+            if (batch == &state.batches[refill])
+                state.last_batch = refill;
+            state.pools_to_reset = pool_idx + 1;
             state.current_pool_allocated += batch_size;
-            return state.cached_sets[0];
+            return allocated[batch_size - 1];
         }
 
         // Fallback to single set if batch allocation failed
@@ -717,6 +769,7 @@ PushDescriptorModule::allocate_push_set(VkDevice device, VkCommandBuffer cmd,
             VkDescriptorSet singleSet = VK_NULL_HANDLE;
             if (real_alloc(device, &allocInfo, &singleSet) == VK_SUCCESS &&
                 singleSet != VK_NULL_HANDLE) {
+                state.pools_to_reset = pool_idx + 1;
                 state.current_pool_allocated++;
                 return singleSet;
             }
@@ -761,12 +814,14 @@ bool PushDescriptorModule::on_cmd_push_descriptor_set(
     if (device == VK_NULL_HANDLE || is_device_native(device))
         return false;
 
-    static std::atomic<uint64_t> emulated_pushes{0};
-    const uint64_t push_index = emulated_pushes.fetch_add(1, std::memory_order_relaxed) + 1;
-    m_pushes_since_present.fetch_add(1, std::memory_order_relaxed);
-    if (push_index == 1 || (push_index & 255u) == 0) {
-        LOGI("push descriptor: emulated %llu vkCmdPushDescriptorSet call(s)",
-             static_cast<unsigned long long>(push_index));
+    if (is_debug_logging()) {
+        static std::atomic<uint64_t> emulated_pushes{0};
+        const uint64_t push_index = emulated_pushes.fetch_add(1, std::memory_order_relaxed) + 1;
+        m_pushes_since_present.fetch_add(1, std::memory_order_relaxed);
+        if (push_index == 1 || (push_index & 255u) == 0) {
+            LOGI("push descriptor: emulated %llu vkCmdPushDescriptorSet call(s)",
+                 static_cast<unsigned long long>(push_index));
+        }
     }
 
     auto pipeline = get_layout(device, layout);
@@ -837,13 +892,15 @@ bool PushDescriptorModule::on_cmd_push_descriptor_set_with_template(
     if (device == VK_NULL_HANDLE || is_device_native(device))
         return false;
 
-    static std::atomic<uint64_t> emulated_template_pushes{0};
-    const uint64_t push_index =
-        emulated_template_pushes.fetch_add(1, std::memory_order_relaxed) + 1;
-    m_pushes_since_present.fetch_add(1, std::memory_order_relaxed);
-    if (push_index == 1 || (push_index & 255u) == 0) {
-        LOGI("push descriptor: emulated %llu vkCmdPushDescriptorSetWithTemplate call(s)",
-             static_cast<unsigned long long>(push_index));
+    if (is_debug_logging()) {
+        static std::atomic<uint64_t> emulated_template_pushes{0};
+        const uint64_t push_index =
+            emulated_template_pushes.fetch_add(1, std::memory_order_relaxed) + 1;
+        m_pushes_since_present.fetch_add(1, std::memory_order_relaxed);
+        if (push_index == 1 || (push_index & 255u) == 0) {
+            LOGI("push descriptor: emulated %llu vkCmdPushDescriptorSetWithTemplate call(s)",
+                 static_cast<unsigned long long>(push_index));
+        }
     }
 
     VkPipelineBindPoint pipelineBindPoint;

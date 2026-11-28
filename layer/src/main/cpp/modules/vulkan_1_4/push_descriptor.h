@@ -120,8 +120,6 @@ class PushDescriptorModule : public IVulkanLayerModule {
     std::shared_ptr<PipelineLayout> get_layout(VkDevice device, VkPipelineLayout layout);
     static bool compatible(const std::shared_ptr<PipelineLayout> &a,
                            const std::shared_ptr<PipelineLayout> &b, uint32_t set);
-    VkDescriptorSet allocate_push_set(VkDevice device, VkCommandBuffer cmd,
-                                      const std::shared_ptr<SetLayout> &layout);
     VkDescriptorSet prepare_snapshot(VkDevice device, VkCommandBuffer cmd,
                                      VkPipelineBindPoint point,
                                      const std::shared_ptr<PipelineLayout> &layout, uint32_t set,
@@ -142,22 +140,30 @@ class PushDescriptorModule : public IVulkanLayerModule {
         std::vector<VkDescriptorPool> pools;
         size_t current_pool_idx = 0;
         uint32_t current_pool_allocated = 0;
+        size_t pools_to_reset = 0;
 
         static constexpr uint32_t BATCH_CAPACITY = 8;
-        std::shared_ptr<SetLayout> cached_layout;
-        VkDescriptorSet cached_sets[BATCH_CAPACITY]{};
-        uint32_t cached_count = 0;
-        uint32_t cached_index = 0;
+        struct Batch {
+            std::shared_ptr<SetLayout> layout;
+            VkDescriptorSet sets[BATCH_CAPACITY]{};
+            uint32_t remaining = 0;
+        };
+        Batch batches[2];
+        unsigned last_batch = 0;
+        std::unordered_map<const SetLayout*, Batch> extra_batches;
 
         void reset_batch() {
-            cached_layout.reset();
-            cached_count = 0;
-            cached_index = 0;
+            extra_batches.clear();
+            for (auto& batch : batches) {
+                batch.layout.reset();
+                batch.remaining = 0;
+            }
         }
     };
-    static void bind_state(CmdPushState &state, VkPipelineBindPoint point,
-                           const std::shared_ptr<PipelineLayout> &layout, uint32_t set,
-                           VkDescriptorSet snapshot);
+    static VkDescriptorSet bind_state(CmdPushState &state, VkPipelineBindPoint point,
+                                      const std::shared_ptr<PipelineLayout> &layout, uint32_t first,
+                                      uint32_t count, VkDescriptorSet snapshot);
+    VkDescriptorSet allocate_push_set(CmdPushState &state, const std::shared_ptr<SetLayout> &layout);
     struct SetLayout {
         VkDevice device = VK_NULL_HANDLE;
         VkDescriptorSetLayout allocation_layout = VK_NULL_HANDLE;

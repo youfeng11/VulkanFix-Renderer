@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -90,6 +92,8 @@ struct Harness {
     VkDescriptorSetLayout set_layout{};
     VkPipelineLayout layout{};
     VkPipeline pipeline{};
+    std::array<VkPipelineLayout, 2> extra_layouts{};
+    std::array<VkDescriptorSetLayout, 2> extra_set_layouts{};
     VkShaderModule shader{};
     VkSampler sampler{};
     VkFence fence{};
@@ -177,6 +181,10 @@ struct Harness {
                 vkDestroyShaderModule(device, shader, nullptr);
             if (layout)
                 vkDestroyPipelineLayout(device, layout, nullptr);
+            for (auto extra : extra_layouts)
+                if (extra) vkDestroyPipelineLayout(device, extra, nullptr);
+            for (auto extra : extra_set_layouts)
+                if (extra) vkDestroyDescriptorSetLayout(device, extra, nullptr);
             if (set_layout)
                 vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
             for (auto b : buffers) {
@@ -266,6 +274,23 @@ struct Harness {
         lci.pushConstantRangeCount = 1;
         lci.pPushConstantRanges = &range;
         success(vkCreatePipelineLayout(device, &lci, nullptr, &layout), "create pipeline layout");
+        const char* push_pattern = getenv("VULKAN_FIX_TEST_PUSH_PATTERN");
+        unsigned layout_count = 1;
+        if (push_pattern) {
+            if (std::strcmp(push_pattern, "alternating") == 0) layout_count = 2;
+            else if (std::strcmp(push_pattern, "rotating") == 0) layout_count = 3;
+            else require(std::strcmp(push_pattern, "single") == 0, "unknown push timing pattern");
+        }
+        std::array<VkPipelineLayout, 3> push_layouts{layout};
+        for (unsigned i = 1; i < layout_count; ++i) {
+            success(vkCreateDescriptorSetLayout(device, &sci, nullptr, &extra_set_layouts[i-1]),
+                    "create extra push layout");
+            auto extra_info = lci;
+            extra_info.pSetLayouts = &extra_set_layouts[i-1];
+            success(vkCreatePipelineLayout(device, &extra_info, nullptr, &extra_layouts[i-1]),
+                    "create extra pipeline layout");
+            push_layouts[i] = extra_layouts[i-1];
+        }
         VkDescriptorUpdateTemplateEntry entry{
             1, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0, sizeof(VkDescriptorBufferInfo)};
         VkDescriptorUpdateTemplateCreateInfo ti{
@@ -330,6 +355,7 @@ struct Harness {
         const char *frames_env = getenv("VULKAN_FIX_TEST_PUSH_FRAMES");
         const uint32_t frame_count = frames_env ? uint32_t(atoi(frames_env)) : 1000u;
         require(frame_count > 0, "push frame count must be positive");
+        std::vector<double> recording_us;
         for (uint32_t frame = 0; frame < frame_count; ++frame) {
             success(vkResetCommandBuffer(cmd, 0), "reset command");
             VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -375,6 +401,14 @@ struct Harness {
             w[0].pImageInfo = &image_info;
             w[1].pBufferInfo = &uniform_info;
             w[2].pBufferInfo = &out_info;
+            if (push_pattern) {
+                const auto start = std::chrono::steady_clock::now();
+                for (unsigned i = 0; i < 64; ++i)
+                    push(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, push_layouts[i % layout_count], 0, 3, w);
+                const auto elapsed = std::chrono::steady_clock::now() - start;
+                if (frame >= 32)
+                    recording_us.push_back(std::chrono::duration<double, std::micro>(elapsed).count());
+            }
             auto dispatch = [&](uint32_t index) {
                 vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &index);
                 vkCmdDispatch(cmd, 1, 1, 1);
@@ -382,10 +416,10 @@ struct Harness {
             push(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 3, w);
             dispatch(0);
             uniform_info.buffer = b.handle;
-            push(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, w + 1);
+            push(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, push_layouts[1 % layout_count], 0, 1, w + 1);
             dispatch(1);
             image_info.imageView = depth_b.view;
-            push(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, w);
+            push(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, push_layouts[2 % layout_count], 0, 1, w);
             dispatch(2);
             uniform_info.buffer = a.handle;
             push_template(cmd, descriptor_template, layout, 0, &uniform_info);
@@ -408,6 +442,11 @@ struct Harness {
                        values[1], values[2], values[3]);
                 throw std::runtime_error("depth-image/partial descriptor snapshot result mismatch");
             }
+        }
+        if (!recording_us.empty()) {
+            std::sort(recording_us.begin(), recording_us.end());
+            printf("64 pushes (%s): samples=%zu median_us=%.2f p95_us=%.2f\n", push_pattern, recording_us.size(),
+                   recording_us[recording_us.size() / 2], recording_us[(recording_us.size() - 1) * 95 / 100]);
         }
         printf("PASS: %u GPU frames sample two D32 depth images correctly across partial "
                "uniform/image and compute-template updates\n", frame_count);

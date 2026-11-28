@@ -181,10 +181,10 @@ VkResult QueueExecution::present(VkQueue queue, const VkPresentInfoKHR *pPresent
 
     auto result = context_.scheduler->native_queue_call(queue, [&]() -> VkResult {
         VkResult res = VK_SUCCESS;
-        if (TBDRBarrierOptimizer::get().is_enabled()) {
+        if (is_debug_logging() && TBDRBarrierOptimizer::get().is_enabled()) {
             TBDRBarrierOptimizer::get().maybe_log_stats();
         }
-        if (context_.push_module && context_.push_module->is_enabled()) {
+        if (is_debug_logging() && context_.push_module && context_.push_module->is_enabled()) {
             VkResult stats_result = VK_SUCCESS;
             context_.push_module->on_queue_present(context_.device, queue, pPresentInfo, stats_result);
         }

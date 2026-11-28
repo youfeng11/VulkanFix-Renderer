@@ -8,6 +8,8 @@
 namespace {
 bool active = false;
 bool fail_layout = false;
+bool fail_reset = false;
+unsigned pool_resets = 0;
 using Key = std::pair<uint64_t, uint64_t>;
 Key key(VkDevice d, uint64_t h) {
     return {(uint64_t)(uintptr_t)d, h};
@@ -67,6 +69,8 @@ VKAPI_ATTR void VKAPI_CALL destroy_pool(VkDevice d, VkDescriptorPool pool,
 }
 VKAPI_ATTR VkResult VKAPI_CALL reset_pool(VkDevice d, VkDescriptorPool pool,
                                           VkDescriptorPoolResetFlags) {
+    ++pool_resets;
+    if (fail_reset) return VK_ERROR_UNKNOWN;
     for (auto it = sets.begin(); it != sets.end();)
         if (it->first.first == (uint64_t)(uintptr_t)d && it->second.pool == pool)
             it = sets.erase(it);
@@ -223,7 +227,7 @@ void run_push_descriptor_regressions(void (*check)(bool, const char *)) {
     check(last_layout_flags == native_sci.flags && last_layout_stages == native_bindings[0].stageFlags,
           "push snapshot allocation layout preserves native compute visibility added to vertex bindings");
     auto layout = (VkPipelineLayout)0x200000001ULL;
-    std::array<VkDescriptorSetLayout, 3> layouts{ordinary, push, ordinary};
+    std::array<VkDescriptorSetLayout, 4> layouts{ordinary, push, ordinary, ordinary};
     VkPushConstantRange range{VK_SHADER_STAGE_ALL, 0, 16};
     VkPipelineLayoutCreateInfo pci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pci.setLayoutCount = uint32_t(layouts.size());
@@ -267,8 +271,38 @@ void run_push_descriptor_regressions(void (*check)(bool, const char *)) {
         auto it = v.find({binding, element});
         return it == v.end() ? uint64_t(0) : it->second;
     };
+    const auto allocated_before = sets.size();
+    std::set<VkDescriptorSet> alternating;
+    for (unsigned i = 0; i < 16; ++i) {
+        push_writes(VK_PIPELINE_BIND_POINT_GRAPHICS, i % 2 ? compatible_layout : layout, 2, writes);
+        alternating.insert(current());
+    }
+    check(alternating.size() == 16 && sets.size() - allocated_before == 16,
+          "alternating push layouts consume every preallocated set and preserve distinct snapshots");
+    auto third_push = (VkDescriptorSetLayout)0x600001234ULL;
+    auto third_layout = (VkPipelineLayout)0x600000001ULL;
+    module.on_post_create_descriptor_set_layout(device, &sci, native_sci, VK_SUCCESS, third_push);
+    layouts[1] = third_push;
+    module.on_post_create_pipeline_layout(device, &pci, VK_SUCCESS, third_layout);
+    layouts[1] = equivalent_push;
+    const VkPipelineLayout rotation[] = {layout, compatible_layout, third_layout};
+    const auto before_rotation = sets.size();
+    std::set<VkDescriptorSet> rotating;
+    for (unsigned i = 0; i < 24; ++i) {
+        push_writes(VK_PIPELINE_BIND_POINT_GRAPHICS, rotation[i % 3], 2, writes);
+        rotating.insert(current());
+    }
+    check(rotating.size() == 24 && sets.size() - before_rotation == 24,
+          "three rotating layouts consume each allocated descriptor snapshot exactly once");
     check(push_writes(VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 2, writes),
           "push snapshot fixture uses actual emulation path");
+    const VkWriteDescriptorSet reversed[] = {writes[1], writes[0]};
+    const auto copies_before_reorder = copies;
+    push_writes(VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 2, reversed);
+    check(copies == copies_before_reorder &&
+              value(current(), 3, 1) == (uint64_t)images[1].imageView &&
+              value(current(), 7) == (uint64_t)buffer.buffer,
+          "reordered full writes replace both bindings without inheriting old descriptors");
     const auto first = current();
     buffer.buffer = (VkBuffer)0x20000000aULL;
     push_writes(VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, writes + 1);
@@ -300,14 +334,14 @@ void run_push_descriptor_regressions(void (*check)(bool, const char *)) {
     check(value(current(), 3) == 0,
           "incompatible push-constant ranges discard prior push descriptors");
     push_writes(VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 2, writes);
-    manager.track_descriptor_binding(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, compatible_layout, 2, 1);
+    manager.track_descriptor_binding(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, compatible_layout, 2, 2);
     push_writes(VK_PIPELINE_BIND_POINT_GRAPHICS, compatible_layout, 1, writes + 1);
     check(value(current(), 3) == (uint64_t)images[0].imageView,
-          "binding a compatible higher set preserves lower push descriptors");
-    manager.track_descriptor_binding(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, incompatible_layout, 2, 1);
+          "binding a compatible range of higher sets preserves lower push descriptors");
+    manager.track_descriptor_binding(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, incompatible_layout, 2, 2);
     push_writes(VK_PIPELINE_BIND_POINT_GRAPHICS, incompatible_layout, 1, writes + 1);
     check(value(current(), 3) == 0,
-          "binding an incompatible higher set disturbs lower push descriptors");
+          "binding an incompatible range of higher sets disturbs lower push descriptors");
     push_writes(VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 2, writes);
     manager.track_descriptor_binding(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1);
     push_writes(VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, writes + 1);
@@ -374,6 +408,20 @@ void run_push_descriptor_regressions(void (*check)(bool, const char *)) {
     push_writes(VK_PIPELINE_BIND_POINT_GRAPHICS, compatible_layout, 1, writes + 1);
     check(value(current(), 3) == 0,
           "command-pool reset clears push snapshots and cached allocations");
+    fail_reset = true;
+    module.on_begin_command_buffer(cmd, nullptr);
+    const auto live_after_failure = sets.size();
+    push_writes(VK_PIPELINE_BIND_POINT_GRAPHICS, compatible_layout, 2, writes);
+    check(manager.command_recording_error(cmd) == VK_ERROR_UNKNOWN &&
+              live_after_failure > 0 && sets.size() == live_after_failure,
+          "a failed private descriptor pool reset preserves its error and blocks allocation");
+    fail_reset = false;
+    module.on_reset_command_buffer(cmd, 0);
+    const auto resets_after_recovery = pool_resets;
+    module.on_begin_command_buffer(cmd, nullptr);
+    check(manager.command_recording_error(cmd) == VK_SUCCESS && sets.empty() &&
+              pool_resets == resets_after_recovery,
+          "rerecording retries the failed reset and skips clean pools on the following begin");
     auto pool_count = pool_destroys;
     manager.track_command_pool_reset(device, pool, true);
     check(pool_destroys > pool_count && sets.empty(),
