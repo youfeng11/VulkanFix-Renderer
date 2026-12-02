@@ -4332,6 +4332,14 @@ OpFunctionEnd
             if (bind_sizes && limited) {
                 VkDeviceSize sizes[]{positions_size - offsets[0], color_bytes - color_stride};
                 vkCmdBindVertexBuffers2EXT(cmd, 0, 2, vertex_buffers, offsets, sizes, nullptr);
+            } else if (cmd == secondary) {
+                // Both captured binds must retain their values when the caller reuses its storage.
+                VkBuffer buffer = vertex_buffers[0];
+                VkDeviceSize offset = offsets[0];
+                vkCmdBindVertexBuffers(cmd, 0, 1, &buffer, &offset);
+                buffer = vertex_buffers[1];
+                offset = offsets[1];
+                vkCmdBindVertexBuffers(cmd, 1, 1, &buffer, &offset);
             } else {
                 vkCmdBindVertexBuffers(cmd, 0, 2, vertex_buffers, offsets);
             }

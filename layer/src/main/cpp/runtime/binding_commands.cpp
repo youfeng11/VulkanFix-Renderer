@@ -104,7 +104,13 @@ void BindingCommands::bind_vertices(
     const VkDeviceSize* pOffsets,
     PFN_vkCmdBindVertexBuffers replay
 ) {
-    if (vkfix::MultiviewCommands::get().capture(commandBuffer, true, [&] {
+    if (vkfix::MultiviewCommands::get().capture(commandBuffer, true, [&]() -> vkfix::MultiviewCommands::Replay {
+        if (bindingCount == 1) {
+            return [buffer = pBuffers[0], offset = pOffsets[0], firstBinding, replay](VkCommandBuffer cmd, uint32_t) {
+                replay(cmd, firstBinding, 1, &buffer, &offset);
+                return VK_SUCCESS;
+            };
+        }
         std::vector<VkBuffer> buffers; std::vector<VkDeviceSize> offsets;
         if (bindingCount) { buffers.assign(pBuffers, pBuffers + bindingCount); offsets.assign(pOffsets, pOffsets + bindingCount); }
         return [buffers = std::move(buffers), offsets = std::move(offsets), firstBinding, replay](VkCommandBuffer cmd, uint32_t) {
