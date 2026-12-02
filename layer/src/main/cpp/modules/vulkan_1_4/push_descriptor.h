@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -136,7 +137,7 @@ class PushDescriptorModule : public IVulkanLayerModule {
             std::shared_ptr<PipelineLayout> layout;
             VkDescriptorSet snapshot = VK_NULL_HANDLE;
         };
-        std::map<VkPipelineBindPoint, std::map<uint32_t, BoundSet>> bindings;
+        std::map<VkPipelineBindPoint, std::vector<std::optional<BoundSet>>> bindings;
         std::vector<VkDescriptorPool> pools;
         size_t current_pool_idx = 0;
         uint32_t current_pool_allocated = 0;

@@ -397,7 +397,8 @@ void PushDescriptorModule::reset_cmd_pools(VkCommandBuffer cmd) {
         return;
 
     auto& state = it->second;
-    state.bindings.clear();
+    for (auto& binding : state.bindings)
+        binding.second.clear();
     state.reset_batch();
     state.error = VK_SUCCESS;
     if (state.pools_to_reset) {
@@ -496,30 +497,32 @@ VkDescriptorSet PushDescriptorModule::bind_state(CmdPushState &state, VkPipeline
                                                  const std::shared_ptr<PipelineLayout> &layout,
                                                  uint32_t first, uint32_t count, VkDescriptorSet snapshot) {
     auto &slots = state.bindings[point];
-    auto current = slots.lower_bound(first);
-    for (auto it = slots.begin(); it != current; ++it) {
-        if (!compatible(it->second.layout, layout, it->first))
-            it->second = {layout, VK_NULL_HANDLE};
+    const auto end = size_t(first) + count;
+    if (slots.size() < end)
+        slots.resize(end);
+    for (uint32_t set = 0; set < first; ++set) {
+        auto& slot = slots[set];
+        if (slot && !compatible(slot->layout, layout, set))
+            *slot = {layout, VK_NULL_HANDLE};
     }
 
     VkDescriptorSet inherited = VK_NULL_HANDLE;
     bool disturb_higher = false;
-    for (uint32_t i = 0; i < count; ++i) {
-        const auto set = first + i;
-        if (current == slots.end() || current->first != set) {
-            slots.emplace_hint(current, set, CmdPushState::BoundSet{layout, snapshot});
-            continue;
-        }
+    for (uint32_t set = first; set < end; ++set) {
+        auto& slot = slots[set];
         // An incompatible replacement disturbs every subsequent old binding.
-        disturb_higher = disturb_higher || !compatible(current->second.layout, layout, set);
-        if (snapshot && !disturb_higher)
-            inherited = current->second.snapshot; // A push replaces exactly one set.
-        current->second = {layout, snapshot};
-        ++current;
+        if (slot) {
+            disturb_higher = disturb_higher || !compatible(slot->layout, layout, set);
+            if (snapshot && !disturb_higher)
+                inherited = slot->snapshot; // A push replaces exactly one set.
+        }
+        slot = CmdPushState::BoundSet{layout, snapshot};
     }
     if (disturb_higher) {
-        for (; current != slots.end(); ++current)
-            current->second = {layout, VK_NULL_HANDLE};
+        for (size_t set = end; set < slots.size(); ++set) {
+            if (auto& slot = slots[set])
+                *slot = {layout, VK_NULL_HANDLE};
+        }
     }
     return inherited;
 }
