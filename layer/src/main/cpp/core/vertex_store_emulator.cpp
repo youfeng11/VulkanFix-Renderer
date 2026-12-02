@@ -249,6 +249,15 @@ struct Rendering {
     std::vector<VkRenderingAttachmentInfo> colors;
     VkRenderingAttachmentInfo depth{}, stencil{};
     bool has_depth = false, has_stencil = false, supported = true;
+    void reset(const VkRenderingInfo& source) {
+        info = source;
+        colors.clear();
+        depth = {};
+        stencil = {};
+        has_depth = false;
+        has_stencil = false;
+        supported = true;
+    }
     void pointers() {
         info.pColorAttachments = colors.empty() ? nullptr : colors.data();
         info.pDepthAttachment = has_depth ? &depth : nullptr;
@@ -2805,8 +2814,7 @@ const VkRenderingInfo *VertexStoreEmulator::begin_rendering(VkCommandBuffer cmd,
         r.supported = false;
         return info;
     }
-    r = {};
-    r.info = *info;
+    r.reset(*info);
     const auto without_resolve = [](VkRenderingAttachmentInfo &a) {
         a.resolveMode = VK_RESOLVE_MODE_NONE;
         a.resolveImageView = VK_NULL_HANDLE;
