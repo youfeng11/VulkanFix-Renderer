@@ -1197,6 +1197,7 @@ VkResult create_tess_capture_pipeline(VkDevice device, const Device& d,
 } // namespace
 struct VertexStoreEmulator::Impl {
     std::atomic<uint32_t> active{0};
+    std::atomic<size_t> replay_pipeline_count{0};
     std::recursive_mutex mutex;
     std::map<VkDevice, Device> devices;
     std::map<VkCommandBuffer, Command> commands;
@@ -1383,6 +1384,7 @@ void VertexStoreEmulator::destroy_device(VkDevice device) {
         REAL(DestroyPipelineLayout)(device, d.indirect_layout, nullptr);
     if (d.indirect_set)
         REAL(DestroyDescriptorSetLayout)(device, d.indirect_set, nullptr);
+    impl->replay_pipeline_count.fetch_sub(d.pipelines.size(), std::memory_order_release);
     impl->devices.erase(it);
     impl->active.store(uint32_t(impl->devices.size()), std::memory_order_release);
 }
@@ -2374,10 +2376,12 @@ bool VertexStoreEmulator::create_pipelines(VkDevice device, VkPipelineCache cach
     lock.lock();
     for (uint32_t i = 0; i < count; ++i) {
         auto &p = prepared[i];
-        if ((p.compute || p.dynamic_vertex || p.capture_order) && out[i])
-            d.pipelines[out[i]] = std::move(p);
-        else
+        if ((p.compute || p.dynamic_vertex || p.capture_order) && out[i]) {
+            if (d.pipelines.insert_or_assign(out[i], std::move(p)).second)
+                impl->replay_pipeline_count.fetch_add(1, std::memory_order_release);
+        } else {
             release_pipeline(device, p);
+        }
     }
     return true;
 }
@@ -2393,6 +2397,7 @@ void VertexStoreEmulator::erase_pipeline(VkDevice device, VkPipeline handle) {
         return;
     release_pipeline(device, it->second);
     map.erase(it);
+    impl->replay_pipeline_count.fetch_sub(1, std::memory_order_release);
 }
 
 void VertexStoreEmulator::pool(VkDevice device, VkCommandPool pool, uint32_t family) {
@@ -4353,7 +4358,7 @@ struct VertexStoreEmulator::IndirectDraw {
 bool VertexStoreEmulator::draw_indirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset,
                                        uint32_t count, uint32_t stride, bool indexed,
                                        VkBuffer count_buffer, VkDeviceSize count_offset) {
-    if (!impl->active.load(std::memory_order_acquire))
+    if (!impl->replay_pipeline_count.load(std::memory_order_acquire))
         return false;
     std::lock_guard<std::recursive_mutex> lock(impl->mutex);
     auto c = impl->command(cmd);
@@ -4418,7 +4423,7 @@ bool VertexStoreEmulator::draw_indirect_byte_count(VkCommandBuffer cmd, uint32_t
                                                    VkBuffer buffer, VkDeviceSize offset,
                                                    uint32_t counter_offset, uint32_t vertex_stride,
                                                    const VkDeviceAddressRangeKHR* counter_address) {
-    if (!impl->active.load(std::memory_order_acquire))
+    if (!impl->replay_pipeline_count.load(std::memory_order_acquire))
         return false;
     std::lock_guard<std::recursive_mutex> lock(impl->mutex);
     auto c = impl->command(cmd);
@@ -4450,7 +4455,7 @@ bool VertexStoreEmulator::draw(VkCommandBuffer cmd, uint32_t count, uint32_t ins
 bool VertexStoreEmulator::draw_multi(VkCommandBuffer cmd, uint32_t draw_count, const void* draws,
                                     uint32_t instances, uint32_t first_instance, uint32_t stride,
                                     bool indexed, const int32_t* shared_vertex_offset) {
-    if (!impl->active.load(std::memory_order_acquire))
+    if (!impl->replay_pipeline_count.load(std::memory_order_acquire))
         return false;
     std::lock_guard<std::recursive_mutex> lock(impl->mutex);
     auto c = impl->command(cmd);
@@ -4484,7 +4489,7 @@ bool VertexStoreEmulator::draw_multi(VkCommandBuffer cmd, uint32_t draw_count, c
 bool VertexStoreEmulator::record_draw(VkCommandBuffer cmd, uint32_t count, uint32_t instances,
                                       uint32_t first, int32_t vertex_offset, uint32_t first_instance,
                                       bool indexed, const IndirectDraw* indirect, uint32_t draw_index) {
-    if (!impl->active.load(std::memory_order_acquire))
+    if (!impl->replay_pipeline_count.load(std::memory_order_acquire))
         return false;
 
     std::lock_guard<std::recursive_mutex> lock(impl->mutex);
