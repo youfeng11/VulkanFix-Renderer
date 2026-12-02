@@ -1,6 +1,7 @@
 #include "multiview_pipelines.h"
 #include "specialized_shader_stages.h"
 #include "shader/spirv_extensions.h"
+#include "vertex_store_emulator.h"
 #include <algorithm>
 #include <new>
 #include <stdexcept>
@@ -14,12 +15,16 @@ MultiviewPipelineVariants::MultiviewPipelineVariants(VkDevice device,
     if (allocator) allocator_ = *allocator;
 }
 MultiviewPipelineVariants::~MultiviewPipelineVariants() { release(); }
-VkPipeline MultiviewPipelineVariants::for_view(uint32_t view) const {
+VkPipeline MultiviewPipelineVariants::for_view(uint32_t view, uint32_t attachment_layers) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return device_ && view < pipelines_.size() ? pipelines_[view] : VK_NULL_HANDLE;
+    if (!device_ || view >= pipelines_.size()) return VK_NULL_HANDLE;
+    if (single_layer_ && attachment_layers > 1) return VK_NULL_HANDLE;
+    if (attachment_layers == 1 && staged_depth_pipelines_[view]) return staged_depth_pipelines_[view];
+    return pipelines_[view];
 }
 void MultiviewPipelineVariants::release() {
     std::array<VkPipeline, 32> retired;
+    std::array<VkPipeline, 32> retired_staged;
     VkDevice device;
     bool published;
     uint32_t representative_view;
@@ -28,6 +33,7 @@ void MultiviewPipelineVariants::release() {
         if (!device_) return;
         device = device_; device_ = VK_NULL_HANDLE;
         retired = pipelines_; pipelines_.fill(VK_NULL_HANDLE);
+        retired_staged = staged_depth_pipelines_; staged_depth_pipelines_.fill(VK_NULL_HANDLE);
         published = published_; representative_view = representative_view_;
     }
     // Layer callbacks can enter the registry again for a private pipeline.
@@ -35,6 +41,8 @@ void MultiviewPipelineVariants::release() {
     for (uint32_t view = 0; view < retired.size(); ++view)
         if (retired[view] && (!published || view != representative_view))
             destroy_(device, retired[view], allocator_ ? &*allocator_ : nullptr);
+    for (const auto handle : retired_staged)
+        if (handle) destroy_(device, handle, allocator_ ? &*allocator_ : nullptr);
 }
 
 MultiviewPipelines& MultiviewPipelines::get() { static MultiviewPipelines registry; return registry; }
@@ -57,11 +65,23 @@ VkResult MultiviewPipelines::create_one(VkDevice device, VkPipelineCache cache,
     if (!pass || !pass->emulated()) return create(device, cache, 1, &info, allocator, &pipeline);
     if (!pass->plan()->core_only) return VK_ERROR_FEATURE_NOT_PRESENT;
     auto variants = std::make_shared<MultiviewPipelineVariants>(device, pass, info.subpass, destroy, allocator);
-    for (uint32_t view = 0; view < 32; ++view) {
-        if (!(variants->view_mask_ & (uint32_t(1) << view))) continue;
+    const bool vertex_stores = VertexStoreEmulator::get().enabled(device);
+    bool paired_depth_views = false;
+    for (uint32_t view = 1; view < 32 && !paired_depth_views; ++view)
+        if (variants->view_mask_ & (uint32_t(1) << view))
+            paired_depth_views = pass->native_view_mask(info.subpass, view) != 0;
+    // A paired depth pass still has a native view mask. Tessellation and geometry
+    // capture need a plain pass even though the logical ViewIndex is specialized.
+    constexpr VkShaderStageFlags capture_stages = VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
+        VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT | VK_SHADER_STAGE_GEOMETRY_BIT;
+    for (uint32_t i = 0; vertex_stores && paired_depth_views && i < info.stageCount; ++i)
+        variants->single_layer_ |= (info.pStages[i].stage & capture_stages) != 0;
+    const auto compile_variant = [&](uint32_t view, bool staged_depth, VkPipeline& variant) {
         VkRenderPass native_pass{};
+        std::shared_ptr<MultiviewPassResources> vertex_pass;
         auto status = pass->native_pass(info.subpass, view, true, true,
-            (routes & NativeInputAttachmentAspects) != 0, native_pass);
+            (routes & NativeInputAttachmentAspects) != 0, native_pass, {}, {}, {},
+            vertex_stores ? &vertex_pass : nullptr, staged_depth);
         if (status != VK_SUCCESS) return status;
         auto native = info;
         native.renderPass = native_pass; native.subpass = 0;
@@ -69,9 +89,19 @@ VkResult MultiviewPipelines::create_one(VkDevice device, VkPipelineCache cache,
             (routes & NativeDeviceGroup) != 0);
         status = stages.prepare(1, &native);
         if (status != VK_SUCCESS) return status;
-        status = create(device, cache, 1, stages.graphics(&native), allocator, &variants->pipelines_[view]);
+        ScopedVertexStorePass vertex_scope(device, native_pass, vertex_pass);
+        status = create(device, cache, 1, stages.graphics(&native), allocator, &variant);
         if (status != VK_SUCCESS) return status;
-        if (!variants->pipelines_[view]) return VK_ERROR_INITIALIZATION_FAILED;
+        return variant ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
+    };
+    for (uint32_t view = 0; view < 32; ++view) {
+        if (!(variants->view_mask_ & (uint32_t(1) << view))) continue;
+        auto status = compile_variant(view, variants->single_layer_, variants->pipelines_[view]);
+        if (status != VK_SUCCESS) return status;
+        if (!variants->single_layer_ && pass->native_view_mask(info.subpass, view)) {
+            status = compile_variant(view, true, variants->staged_depth_pipelines_[view]);
+            if (status != VK_SUCCESS) return status;
+        }
         if (!variants->representative_) {
             variants->representative_ = variants->pipelines_[view]; variants->representative_view_ = view;
         }

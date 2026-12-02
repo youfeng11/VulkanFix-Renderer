@@ -1,4 +1,5 @@
 #include "transfer_commands.h"
+#include "core/vertex_store_emulator.h"
 #include "state/execution_state.h"
 #include "core/multiview_commands.h"
 #include "core/multiview_attachments.h"
@@ -264,6 +265,8 @@ void TransferCommands::copy_query_results(
     VkQueryResultFlags flags
 ) {
     TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
+    if (VertexStoreEmulator::get().copy_segmented_occlusion(commandBuffer, queryPool, firstQuery, queryCount,
+            dstBuffer, dstOffset, stride, flags)) return;
     const auto backend = context_.backend_for_command(context_.owner,commandBuffer);
     const auto device = backend.device;
     PFN_vkCmdCopyQueryPoolResults real_fn = backend.native->CmdCopyQueryPoolResults ? backend.native->CmdCopyQueryPoolResults : context_.proc<PFN_vkCmdCopyQueryPoolResults>(device,"vkCmdCopyQueryPoolResults");

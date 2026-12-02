@@ -94,6 +94,7 @@ private:
         std::shared_ptr<MultiviewDescriptorSet> source;
         uint64_t revision;
         uint32_t view;
+        uint32_t attachment_layers;
         MultiviewInputSelection inputs;
         VkDescriptorPool pool;
         VkDescriptorSet handle;

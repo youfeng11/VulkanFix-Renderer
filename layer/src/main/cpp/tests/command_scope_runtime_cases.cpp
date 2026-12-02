@@ -4,6 +4,7 @@
 #include "runtime/device_group_resources.h"
 #include "core/layer_module.h"
 #include "core/tbdr_barrier_optimizer.h"
+#include "pipe/command_replay.h"
 #include <array>
 #include <cstring>
 #include <string>
@@ -30,8 +31,39 @@ template<unsigned N> VKAPI_ATTR void VKAPI_CALL begin_indexed(VkCommandBuffer co
 template<unsigned N> VKAPI_ATTR void VKAPI_CALL end_indexed(VkCommandBuffer command, VkQueryPool, uint32_t query, uint32_t index) { auto& p = command_provider<N>(command); p.valid &= query == 2 && index == 3 && p.depth > 0; p.events.push_back("indexed:end"); }
 template<unsigned N> VKAPI_ATTR void VKAPI_CALL begin_feedback(VkCommandBuffer command, uint32_t first, uint32_t count, const VkBuffer*, const VkDeviceSize* offsets) { auto& p = command_provider<N>(command); p.valid &= first == 0 && count == 1 && offsets[0] == 64 && p.depth > 0; p.events.push_back("feedback:begin"); }
 template<unsigned N> VKAPI_ATTR void VKAPI_CALL end_feedback(VkCommandBuffer command, uint32_t first, uint32_t count, const VkBuffer*, const VkDeviceSize* offsets) { auto& p = command_provider<N>(command); p.valid &= first == 0 && count == 1 && offsets[0] == 64 && p.depth > 0; p.events.push_back("feedback:end"); }
+constexpr VkBindTransformFeedbackBuffer2InfoEXT address_feedback_info{
+    VK_STRUCTURE_TYPE_BIND_TRANSFORM_FEEDBACK_BUFFER_2_INFO_EXT, nullptr, {0x100000040ull, 96},
+    VK_ADDRESS_COMMAND_FULLY_BOUND_BIT_KHR | VK_ADDRESS_COMMAND_TRANSFORM_FEEDBACK_BUFFER_USAGE_BIT_KHR,
+};
+template<unsigned N> VKAPI_ATTR void VKAPI_CALL bind_feedback_address(VkCommandBuffer command, uint32_t first,
+    uint32_t count, const VkBindTransformFeedbackBuffer2InfoEXT* infos) {
+    auto& p = command_provider<N>(command);
+    p.valid &= !p.depth && first == 0 && count == 1 && infos &&
+        infos[0].addressRange.address == address_feedback_info.addressRange.address &&
+        infos[0].addressRange.size == address_feedback_info.addressRange.size &&
+        infos[0].addressFlags == address_feedback_info.addressFlags;
+    p.events.push_back("feedback address:bind");
+}
+template<unsigned N> VKAPI_ATTR void VKAPI_CALL begin_feedback_address(VkCommandBuffer command, uint32_t first,
+    uint32_t count, const VkBindTransformFeedbackBuffer2InfoEXT* infos) {
+    auto& p = command_provider<N>(command);
+    p.valid &= p.depth > 0 && first == 0 && count == 0 && !infos;
+    p.events.push_back("feedback address:begin");
+}
+template<unsigned N> VKAPI_ATTR void VKAPI_CALL end_feedback_address(VkCommandBuffer command, uint32_t first,
+    uint32_t count, const VkBindTransformFeedbackBuffer2InfoEXT* infos) {
+    auto& p = command_provider<N>(command);
+    p.valid &= p.depth > 0 && first == 0 && count == 0 && !infos;
+    p.events.push_back("feedback address:end");
+}
 template<unsigned N> VKAPI_ATTR void VKAPI_CALL conditional(VkCommandBuffer command, const VkConditionalRenderingBeginInfoEXT* info) { auto& p = command_provider<N>(command); p.valid &= info->offset == 64 && p.depth > 0; p.events.push_back("conditional:begin"); }
 template<unsigned N> VKAPI_ATTR void VKAPI_CALL conditional_end(VkCommandBuffer command) { auto& p = command_provider<N>(command); p.valid &= !p.depth; p.events.push_back("conditional:end"); }
+template<unsigned N> VKAPI_ATTR void VKAPI_CALL restore_predicate(VkCommandBuffer command, const VkConditionalRenderingBeginInfoEXT* info) {
+    auto& p = command_provider<N>(command);
+    p.valid &= info && info->buffer == (VkBuffer)uint64_t(0xc744) && info->offset == 64 &&
+        info->flags == VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT;
+    p.events.push_back("predicate:restore");
+}
 template<unsigned N> VKAPI_ATTR void VKAPI_CALL line(VkCommandBuffer command, float value) { auto& p = command_provider<N>(command); p.valid &= value == 1.25f; p.events.push_back("state:line"); }
 template<unsigned N> VKAPI_ATTR void VKAPI_CALL blend(VkCommandBuffer command, const float values[4]) { auto& p = command_provider<N>(command); p.valid &= values[0] == 0.25f && values[3] == 1; p.events.push_back("state:blend"); }
 template<unsigned N> VKAPI_ATTR void VKAPI_CALL label(VkCommandBuffer command, const VkDebugUtilsLabelEXT* info) { auto& p = command_provider<N>(command); ++p.labels; p.valid &= !std::strcmp(info->pLabelName,"scope"); }
@@ -46,6 +78,9 @@ void* resolve(void* owner, VkDevice target, const char* name) {
     if (p.omit) return nullptr;
 #define ROUTE(vk, fn) if (!std::strcmp(name,vk)) return first ? (void*)fn<0> : (void*)fn<1>
     ROUTE("vkCmdBeginQueryIndexedEXT",begin_indexed); ROUTE("vkCmdEndQueryIndexedEXT",end_indexed); ROUTE("vkCmdBeginTransformFeedbackEXT",begin_feedback); ROUTE("vkCmdEndTransformFeedbackEXT",end_feedback); ROUTE("vkCmdBeginConditionalRenderingEXT",conditional); ROUTE("vkCmdEndConditionalRenderingEXT",conditional_end); ROUTE("vkCmdSetLineWidth",line); ROUTE("vkCmdSetBlendConstants",blend);
+    ROUTE("vkCmdBindTransformFeedbackBuffers2EXT", bind_feedback_address);
+    ROUTE("vkCmdBeginTransformFeedback2EXT", begin_feedback_address);
+    ROUTE("vkCmdEndTransformFeedback2EXT", end_feedback_address);
 #undef ROUTE
     p.valid = false; return nullptr;
 }
@@ -76,12 +111,39 @@ void run_command_scope_runtime_regressions(void (*check)(bool,const char*)) {
         query.begin(p.command,pool,2,0,nullptr,nullptr); query.begin_feedback(p.command,0,1,&buffer,&offset); query.end_feedback(p.command,0,1,&buffer,&offset); query.end(p.command,pool,2,nullptr);
         check(!p.depth && p.events == std::vector<std::string>{"block","backend","query:begin","block","feedback:begin","feedback:end","unblock","unblock","backend","query:end"},
             "command scope runtime retains nested query and feedback boundaries and their native-call ordering");
+        p.events.clear();
+        query.bind_feedback_address(p.command, 0, 1, &address_feedback_info);
+        query.begin_feedback_address(p.command, 0, 0, nullptr);
+        query.end_feedback(p.command, 0, 1, &buffer, &offset);
+        query.begin_feedback(p.command, 0, 1, &buffer, &offset);
+        query.end_feedback_address(p.command, 0, 0, nullptr);
+        check(!p.depth && p.events == std::vector<std::string>{"feedback address:bind", "block", "feedback address:begin",
+            "feedback:end", "unblock", "block", "feedback:begin", "feedback address:end", "unblock"},
+            "buffer and device address feedback commands share the same tiler split scope");
         p.events.clear(); query.begin_indexed(p.command,pool,2,0,3); query.end_indexed(p.command,pool,2,3);
         check(!p.depth && p.events == std::vector<std::string>{"block","indexed:begin","indexed:end","unblock"},
             "command scope runtime ends indexed native queries before releasing the tiler split block");
         VkConditionalRenderingBeginInfoEXT conditional_info{VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT}; conditional_info.buffer = buffer; conditional_info.offset = 64; p.events.clear(); query.begin_conditional(p.command,&conditional_info); query.end_conditional(p.command);
         check(!p.depth && p.events == std::vector<std::string>{"block","conditional:begin","unblock","conditional:end"} && conditional_info.offset == 64,
             "command scope runtime preserves conditional-rendering guard order and caller input");
+        p.events.clear();
+        conditional_info.flags = VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT;
+        const auto resume = i ? restore_predicate<1> : restore_predicate<0>;
+        const auto pause = i ? conditional_end<1> : conditional_end<0>;
+        {
+            const vkfix::pipe::ScopedConditionalPause scope(p.command, &conditional_info, resume, pause);
+            check(scope.valid() && p.events == std::vector<std::string>{"conditional:end"},
+                "query aggregation pauses the native predicate before recording work");
+            p.events.push_back("aggregate");
+        }
+        check(p.events == std::vector<std::string>{"conditional:end", "aggregate", "predicate:restore"},
+            "query aggregation restores the exact predicate after recording work");
+        p.events.clear();
+        {
+            const vkfix::pipe::ScopedConditionalPause scope(p.command, &conditional_info, nullptr, pause);
+            check(!scope.valid(), "query aggregation requires both native predicate commands");
+        }
+        check(p.events.empty(), "missing predicate commands leave the active scope intact");
         p.omit = true; p.events.clear(); query.begin_feedback(p.command,0,1,&buffer,&offset); query.end_feedback(p.command,0,1,&buffer,&offset);
         check(!p.depth && p.events == std::vector<std::string>{"block","unblock"},
             "command scope runtime balances extension scopes even when the selected provider has no native command");

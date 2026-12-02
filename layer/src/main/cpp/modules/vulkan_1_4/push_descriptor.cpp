@@ -5,6 +5,7 @@
 #include "vk_pnext.h"
 #include "core/driver_trust.h"
 #include "core/native_instance_state.h"
+#include "core/vertex_store_emulator.h"
 #include <algorithm>
 #include <iterator>
 #include <numeric>
@@ -177,6 +178,16 @@ void PushDescriptorModule::on_post_create_device(VkPhysicalDevice physicalDevice
         }
         LOGI("Device %p created: push descriptor %s", device, native ? "NATIVE" : "EMULATED");
     }
+}
+
+void PushDescriptorModule::use_snapshots_for_replay(VkDevice device) {
+    std::unique_lock<std::shared_mutex> lock(m_rw_mutex);
+    const auto found = m_device_native_support.find((uint64_t)(uintptr_t)device);
+    if (found == m_device_native_support.end() || !found->second) return;
+    found->second = false;
+    if (m_primary_dev.load(std::memory_order_relaxed) == device)
+        m_primary_native.store(false, std::memory_order_relaxed);
+    LOGI("Device %p uses push descriptor snapshots for vertex storage replay", device);
 }
 
 void PushDescriptorModule::on_destroy_device(VkDevice device) {
@@ -810,6 +821,23 @@ PushDescriptorModule::allocate_push_set(CmdPushState &state,
     return VK_NULL_HANDLE;
 }
 
+void PushDescriptorModule::bind_snapshot(VkDevice device, VkCommandBuffer cmd,
+    VkPipelineBindPoint point, VkPipelineLayout layout, uint32_t set, VkDescriptorSet snapshot,
+    PFN_vkCmdBindDescriptorSets bind) {
+    if (!bind) {
+        bind = reinterpret_cast<PFN_vkCmdBindDescriptorSets>(
+            get_real_proc(get_last_instance(), device, "vkCmdBindDescriptorSets"));
+    }
+    if (!bind) {
+        fail_recording(cmd, VK_ERROR_INITIALIZATION_FAILED);
+        return;
+    }
+    bind(cmd, point, layout, set, 1, &snapshot, 0, nullptr);
+    // This is the native set representing the push at this point in the
+    // recording. Replay can bind it at the compute bind point as well.
+    VertexStoreEmulator::get().bind_sets(cmd, point, layout, set, 1, &snapshot, 0, nullptr);
+}
+
 bool PushDescriptorModule::on_cmd_push_descriptor_set(
     VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout,
     uint32_t set, uint32_t descriptorWriteCount, const VkWriteDescriptorSet *pDescriptorWrites) {
@@ -872,16 +900,8 @@ bool PushDescriptorModule::on_cmd_push_descriptor_set(
     if (modWrites != stackWrites)
         free(modWrites);
 
-    if (dt.CmdBindDescriptorSets) {
-        dt.CmdBindDescriptorSets(commandBuffer, pipelineBindPoint, layout, set, 1, &descSet, 0,
-                                 NULL);
-    } else {
-        PFN_vkCmdBindDescriptorSets real_bind = (PFN_vkCmdBindDescriptorSets)get_real_proc(
-            get_last_instance(), device, "vkCmdBindDescriptorSets");
-        if (real_bind) {
-            real_bind(commandBuffer, pipelineBindPoint, layout, set, 1, &descSet, 0, NULL);
-        }
-    }
+    bind_snapshot(device, commandBuffer, pipelineBindPoint, layout, set, descSet,
+                  dt.CmdBindDescriptorSets);
 
     LOG_OPT_DEBUG("PushDescriptor: emulated vkCmdPushDescriptorSetKHR for cmd %p set %u",
                   commandBuffer, set);
@@ -934,20 +954,10 @@ bool PushDescriptorModule::on_cmd_push_descriptor_set_with_template(
     if (descSet == VK_NULL_HANDLE)
         return true;
 
-    const auto &dt = LayerManager::get().get_dispatch_table(device);
     LayerManager::get().dispatch_update_descriptor_set_with_template(
         device, descSet, descriptorUpdateTemplate, pData);
-
-    if (dt.CmdBindDescriptorSets) {
-        dt.CmdBindDescriptorSets(commandBuffer, pipelineBindPoint, layout, set, 1, &descSet, 0,
-                                 NULL);
-    } else {
-        PFN_vkCmdBindDescriptorSets real_bind = (PFN_vkCmdBindDescriptorSets)get_real_proc(
-            get_last_instance(), device, "vkCmdBindDescriptorSets");
-        if (real_bind) {
-            real_bind(commandBuffer, pipelineBindPoint, layout, set, 1, &descSet, 0, NULL);
-        }
-    }
+    const auto bind = LayerManager::get().get_dispatch_table(device).CmdBindDescriptorSets;
+    bind_snapshot(device, commandBuffer, pipelineBindPoint, layout, set, descSet, bind);
 
     LOG_OPT_DEBUG(
         "PushDescriptor: emulated vkCmdPushDescriptorSetWithTemplateKHR for cmd %p set %u",

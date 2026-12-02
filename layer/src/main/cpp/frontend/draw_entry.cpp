@@ -49,6 +49,22 @@ VK_LAYER_EXPORT void VKAPI_CALL vkCmdDrawIndexedIndirect(
     LayerManager::get().dispatch_cmd_draw_indexed_indirect(commandBuffer, buffer, offset, drawCount, stride);
 }
 
+VK_LAYER_EXPORT void VKAPI_CALL vkCmdDrawIndirectByteCountEXT(
+    VkCommandBuffer cmd, uint32_t instances, uint32_t first_instance, VkBuffer counter,
+    VkDeviceSize buffer_offset, uint32_t counter_offset, uint32_t stride
+) {
+    LayerManager::get().dispatch_cmd_draw_indirect_byte_count(cmd, instances, first_instance, counter,
+                                                             buffer_offset, counter_offset, stride);
+}
+
+VK_LAYER_EXPORT void VKAPI_CALL vkCmdDrawIndirectByteCount2EXT(
+    VkCommandBuffer cmd, uint32_t instances, uint32_t first_instance, const VkBindTransformFeedbackBuffer2InfoEXT* counter,
+    uint32_t counter_offset, uint32_t stride
+) {
+    LayerManager::get().dispatch_cmd_draw_indirect_byte_count_address(cmd, instances, first_instance, counter,
+                                                                     counter_offset, stride);
+}
+
 VK_LAYER_EXPORT void VKAPI_CALL vkCmdDrawIndirectCount(
     VkCommandBuffer commandBuffer,
     VkBuffer buffer,

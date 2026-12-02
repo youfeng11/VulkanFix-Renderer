@@ -113,6 +113,12 @@ static inline PFN_vkVoidFunction lookup_layer_proc(const char* pName, bool is_de
             MATCH(vkCmdPushConstants2KHR);
             MATCH(vkCmdBindIndexBuffer2);
             MATCH(vkCmdBindIndexBuffer2KHR);
+            MATCH(vkCmdSetPrimitiveRestartIndexEXT);
+            MATCH(vkCmdSetPrimitiveRestartEnable);
+            MATCH(vkCmdSetPrimitiveRestartEnableEXT);
+            MATCH(vkCmdSetPrimitiveTopology);
+            MATCH(vkCmdSetPrimitiveTopologyEXT);
+            MATCH(vkCmdSetVertexInputEXT);
             MATCH(vkCmdBeginConditionalRenderingEXT);
             MATCH(vkCmdEndConditionalRenderingEXT);
             MATCH(vkCmdDrawMultiEXT);
@@ -124,8 +130,12 @@ static inline PFN_vkVoidFunction lookup_layer_proc(const char* pName, bool is_de
             MATCH(vkCmdEndQuery);
             MATCH(vkCmdBeginQueryIndexedEXT);
             MATCH(vkCmdEndQueryIndexedEXT);
+            MATCH(vkCmdBindTransformFeedbackBuffersEXT);
             MATCH(vkCmdBeginTransformFeedbackEXT);
             MATCH(vkCmdEndTransformFeedbackEXT);
+            MATCH(vkCmdBindTransformFeedbackBuffers2EXT);
+            MATCH(vkCmdBeginTransformFeedback2EXT);
+            MATCH(vkCmdEndTransformFeedback2EXT);
             MATCH(vkCmdBindVertexBuffers);
             MATCH(vkCmdBindVertexBuffers2);
             MATCH(vkCmdBindVertexBuffers2EXT);
@@ -140,6 +150,8 @@ static inline PFN_vkVoidFunction lookup_layer_proc(const char* pName, bool is_de
             MATCH(vkCmdPipelineBarrier2KHR);
             MATCH(vkCmdDrawIndexedIndirect);
             MATCH(vkCmdDrawIndirect);
+            MATCH(vkCmdDrawIndirectByteCountEXT);
+            MATCH(vkCmdDrawIndirectByteCount2EXT);
             MATCH(vkCmdDrawIndexedIndirectCount);
             MATCH(vkCmdDrawIndexedIndirectCountKHR);
             MATCH(vkCmdDrawIndexedIndirectCountAMD);
@@ -199,6 +211,7 @@ static inline PFN_vkVoidFunction lookup_layer_proc(const char* pName, bool is_de
         MATCH(vkCreateGraphicsPipelines);
         MATCH(vkCreateBuffer);
         MATCH(vkCreateCommandPool);
+        MATCH(vkCreateQueryPool);
         MATCH(vkCreateComputePipelines);
         MATCH(vkCreatePipelineCache);
         MATCH(vkCreateDescriptorSetLayout);
@@ -240,6 +253,7 @@ static inline PFN_vkVoidFunction lookup_layer_proc(const char* pName, bool is_de
         MATCH(vkDestroyShaderModule);
         MATCH(vkDestroyBuffer);
         MATCH(vkDestroyCommandPool);
+        MATCH(vkDestroyQueryPool);
         if (!is_device_only) {
             MATCH(vkDestroyInstance);
             MATCH(vkDestroySurfaceKHR);
@@ -281,6 +295,9 @@ static inline PFN_vkVoidFunction lookup_layer_proc(const char* pName, bool is_de
         MATCH(vkGetBufferMemoryRequirements2KHR);
         MATCH(vkGetImageMemoryRequirements2);
         MATCH(vkGetImageMemoryRequirements2KHR);
+        MATCH(vkGetQueryPoolResults);
+        MATCH(vkGetDeviceImageMemoryRequirements);
+        MATCH(vkGetDeviceImageMemoryRequirementsKHR);
         MATCH(vkGetImageSparseMemoryRequirements2);
         MATCH(vkGetImageSparseMemoryRequirements2KHR);
         MATCH(vkGetDescriptorSetLayoutSupport);
@@ -447,6 +464,10 @@ VK_LAYER_EXPORT PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice devic
     if (metadata && !vkfix::public_device_proc_allowed(device, *metadata))
         return nullptr;
     if (!device && strncmp(pName, "vk", 2) == 0)
+        return nullptr;
+    if ((!strcmp(pName, "vkGetDeviceImageMemoryRequirements") ||
+         !strcmp(pName, "vkGetDeviceImageMemoryRequirementsKHR")) &&
+        !LayerManager::get().get_dispatch_table(device).GetDeviceImageMemoryRequirements)
         return nullptr;
 
     PFN_vkVoidFunction custom_proc = LayerManager::get().get_custom_proc(pName);

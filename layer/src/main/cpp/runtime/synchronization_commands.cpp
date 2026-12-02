@@ -5,6 +5,7 @@
 #include "core/discard_state_repair.h"
 #include "core/layout_compat.h"
 #include "core/tbdr_barrier_optimizer.h"
+#include "core/vertex_store_emulator.h"
 #include <algorithm>
 #include <new>
 
@@ -142,7 +143,6 @@ void SynchronizationCommands::barrier(
     } catch (const std::bad_alloc&) { multiview.record_error(commandBuffer,VK_ERROR_OUT_OF_HOST_MEMORY); return; }
 
     if (dt.CmdPipelineBarrier) {
-        dt.CmdPipelineBarrier(
         VkMemoryBarrier transfer_scope{};
         auto& optimizer = TBDRBarrierOptimizer::get();
         if (volume_layouts) {
@@ -152,6 +152,7 @@ void SynchronizationCommands::barrier(
                 srcStageMask, dstStageMask, dependencyFlags, memoryBarrierCount, pMemoryBarriers,
                 bufferMemoryBarrierCount, imageMemoryBarrierCount, transfer_scope);
         }
+        dt.CmdPipelineBarrier(
             commandBuffer,
             srcStageMask,
             dstStageMask,
@@ -220,9 +221,9 @@ void SynchronizationCommands::barrier2(
     const auto device = attachment_device;
     const auto& dt = *context_.backend_for_device(context_.owner,device);
     if (dt.CmdPipelineBarrier2) {
-        dt.CmdPipelineBarrier2(commandBuffer, info);
         auto& optimizer = TBDRBarrierOptimizer::get();
         if (optimizer.tracks_transfers(device)) optimizer.on_cmd_action(commandBuffer);
+        dt.CmdPipelineBarrier2(commandBuffer, info);
     }
 }
 
@@ -258,6 +259,7 @@ void SynchronizationCommands::execute(
     const auto invalidate = [owner = context_.owner, invalidate_secondary_state = context_.invalidate_secondary_state](VkCommandBuffer target, uint32_t) {
         if (invalidate_secondary_state) invalidate_secondary_state(owner, target);
         vkfix::DiscardStateRepair::get().forget_command(target);
+        VertexStoreEmulator::get().invalidate_bindings(target);
         return VK_SUCCESS;
     };
     if (vkfix::MultiviewCommands::get().execute(commandBuffer, commandBufferCount, pCommandBuffers, invalidate)) {
@@ -337,9 +339,9 @@ void SynchronizationCommands::device_mask(
     uint32_t deviceMask,
     PFN_vkCmdSetDeviceMask replay
 ) {
+    TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
     const auto device = context_.device_for_command(context_.owner,commandBuffer);
     // A singleton mask of one is implicit in native Vulkan1.0. Function
-    TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
     // pointer presence alone does not mean its core/KHR route was enabled.
     if (!(context_.policy_for_device(context_.owner,device).native_routes & vkfix::NativeDeviceGroup)) return;
     if (vkfix::MultiviewCommands::get().capture(commandBuffer, true, [=] {

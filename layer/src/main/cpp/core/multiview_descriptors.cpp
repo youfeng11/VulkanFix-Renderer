@@ -1,4 +1,5 @@
 #include "multiview_descriptors.h"
+#include "pipe/command_replay.h"
 #include "driver_loader.h"
 #include "layout_compat.h"
 #include "volume_attachment.h"
@@ -327,8 +328,10 @@ VkResult MultiviewDescriptorArena::select_locked(VkDevice device, VkDescriptorSe
     try {
         auto selection = used; std::sort(selection.begin(), selection.end());
         selection.erase(std::unique(selection.begin(), selection.end()), selection.end());
+        const auto attachment_layers = whole ? 1u : pipe::replay_attachment_layers();
         for (const auto& cached : native_)
             if (cached.source == set && cached.revision == set->revision && cached.view == view && cached.inputs == selection && cached.whole == whole &&
+                cached.attachment_layers == attachment_layers &&
                 cached.attachments == AttachmentReplayScope::current()) {
                 result = cached.handle; return VK_SUCCESS;
             }
@@ -367,7 +370,8 @@ VkResult MultiviewDescriptorArena::select_locked(VkDevice device, VkDescriptorSe
             if (!input.view || !input.view->covers_view(view)) continue;
             if (input.view->image() && input.view->image()->emulated_attachment && !AttachmentReplayScope::lookup(input.view.get())) continue;
             VkImageView slice{};
-            const auto status = whole ? input.view->whole(0,slice) : input.view->slice(view, 0, slice);
+            const auto status = whole ? input.view->whole(0,slice) :
+                input.view->slice(view - (attachment_layers - 1), 0, slice, attachment_layers);
             if (status != VK_SUCCESS) return status;
             auto layout = input.layout;
             if (LayoutCompat::get().is_emulated(device)) layout = LayoutCompat::sanitize(layout);
@@ -411,16 +415,20 @@ VkResult MultiviewDescriptorArena::select_locked(VkDevice device, VkDescriptorSe
                 }
             if (!grew) break;
         }
-        destroy_layout(device, layout, nullptr);
-        if (status != VK_SUCCESS) return status;
+        if (status != VK_SUCCESS) {
+            destroy_layout(device, layout, nullptr);
+            return status;
+        }
         for (auto& c : copies) c.dstSet = shadow;
         for (auto& w : writes) w.dstSet = shadow;
         // Vulkan applies writes before copies WITHIN a call, so the initial
         // native copy and the selected input-view overrides are separate calls.
         if (!copies.empty()) update(device, 0, nullptr, uint32_t(copies.size()), copies.data());
         if (!writes.empty()) update(device, uint32_t(writes.size()), writes.data(), 0, nullptr);
+        destroy_layout(device, layout, nullptr);
         device_ = device;
-        native_.push_back({set, set->revision, view, std::move(selection), pool, shadow,whole,AttachmentReplayScope::current()});
+        native_.push_back({set, set->revision, view, attachment_layers, std::move(selection), pool, shadow,whole,
+            AttachmentReplayScope::current()});
         result = shadow; return VK_SUCCESS;
     } catch (const std::bad_alloc&) { return VK_ERROR_OUT_OF_HOST_MEMORY; }
 }

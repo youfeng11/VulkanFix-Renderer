@@ -234,6 +234,16 @@ private:
         uint32_t colorAttachmentCount = 0;
         bool has_depth_stencil = false;
         AttachmentDesc depthStencilAttachment{};
+        AttachmentDesc depthStencilResolveAttachment{};
+        VkImageLayout stencilLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImageLayout stencilResolveLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkResolveModeFlagBits depthResolveMode = VK_RESOLVE_MODE_NONE;
+        VkResolveModeFlagBits stencilResolveMode = VK_RESOLVE_MODE_NONE;
+        bool has_depth_stencil_resolve() const { return depthResolveMode || stencilResolveMode; }
+        bool uses_render_pass2() const {
+            return has_depth_stencil_resolve() || stencilLayout != VK_IMAGE_LAYOUT_UNDEFINED ||
+                stencilResolveLayout != VK_IMAGE_LAYOUT_UNDEFINED;
+        }
         std::vector<AttachmentDesc> resolveAttachments;
         uint32_t resolveAttachmentCount = 0;
 
@@ -244,6 +254,9 @@ private:
                 resolveAttachmentCount != o.resolveAttachmentCount ||
                 has_depth_stencil != o.has_depth_stencil) return false;
             if (has_depth_stencil && !(depthStencilAttachment == o.depthStencilAttachment)) return false;
+            if (depthResolveMode != o.depthResolveMode || stencilResolveMode != o.stencilResolveMode ||
+                stencilLayout != o.stencilLayout || stencilResolveLayout != o.stencilResolveLayout ||
+                !(depthStencilResolveAttachment == o.depthStencilResolveAttachment)) return false;
             for (uint32_t i = 0; i < colorAttachmentCount; ++i) {
                 if (!(colorAttachments[i] == o.colorAttachments[i])) return false;
             }
@@ -281,6 +294,7 @@ private:
         VkDevice device = VK_NULL_HANDLE;
         bool is_rendering = false;
         bool legacy = false;
+        bool renderPass2 = false;
         VkRenderPass activeRenderPass = VK_NULL_HANDLE;
         VkFramebuffer activeFramebuffer = VK_NULL_HANDLE;
         VkRenderPass continuation = VK_NULL_HANDLE;

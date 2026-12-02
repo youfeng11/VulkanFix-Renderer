@@ -112,6 +112,7 @@ struct DeviceDispatchTable {
     PFN_vkCmdBeginRenderPass2KHR CmdBeginRenderPass2 = nullptr;
     PFN_vkCmdNextSubpass2KHR CmdNextSubpass2 = nullptr;
     PFN_vkCmdEndRenderPass2KHR CmdEndRenderPass2 = nullptr;
+    bool depth_stencil_resolve = false;
     PFN_vkCmdDrawIndirectCountKHR CmdDrawIndirectCount = nullptr;
     PFN_vkCmdDrawIndexedIndirectCountKHR CmdDrawIndexedIndirectCount = nullptr;
     PFN_vkGetBufferOpaqueCaptureAddress GetBufferOpaqueCaptureAddress = nullptr;
@@ -121,6 +122,7 @@ struct DeviceDispatchTable {
     PFN_vkBindImageMemory2 BindImageMemory2 = nullptr;
     PFN_vkGetBufferMemoryRequirements2 GetBufferMemoryRequirements2 = nullptr;
     PFN_vkGetImageMemoryRequirements2 GetImageMemoryRequirements2 = nullptr;
+    PFN_vkGetDeviceImageMemoryRequirements GetDeviceImageMemoryRequirements = nullptr;
     PFN_vkGetImageSparseMemoryRequirements2 GetImageSparseMemoryRequirements2 = nullptr;
     PFN_vkUpdateDescriptorSetWithTemplate UpdateDescriptorSetWithTemplate = nullptr;
     PFN_vkCreateDescriptorUpdateTemplate CreateDescriptorUpdateTemplate = nullptr;

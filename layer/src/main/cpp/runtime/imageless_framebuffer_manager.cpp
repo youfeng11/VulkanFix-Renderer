@@ -1,5 +1,7 @@
 #include "imageless_framebuffer_manager.h"
 #include "core/vk_pnext.h"
+#include "core/input_pnext_copy.h"
+#include "core/multiview_attachments.h"
 #include <algorithm>
 #include <new>
 #include <type_traits>
@@ -82,7 +84,7 @@ bool ImagelessFramebufferManager::destroy(VkDevice device, VkFramebuffer framebu
     return true;
 }
 ImagelessFramebufferManager::ResolveResult ImagelessFramebufferManager::resolve(
-    const VkRenderPassBeginInfo* begin, VkRenderPassBeginInfo& out) {
+    const VkRenderPassBeginInfo* begin, VkRenderPassBeginInfo& out, vkfix::InputPNextCopy& chain) {
     if (!begin || !begin->framebuffer || !record_count_.load(std::memory_order_relaxed))
         return ResolveResult::NotImageless;
     try {
@@ -101,12 +103,19 @@ ImagelessFramebufferManager::ResolveResult ImagelessFramebufferManager::resolve(
             LOGE("ImagelessFramebuffer: begin without attachment views");
             return ResolveResult::Failed;
         }
+        const void* native_next = attachments->pNext;
+        if (begin->pNext != attachments) {
+            const auto status = chain.copy(begin->pNext, vkfix::InputChainKind::RenderPassBegin, false,
+                VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO);
+            if (status != VK_SUCCESS) return ResolveResult::Failed;
+            native_next = chain.head();
+        }
         key.views.assign(attachments->pAttachments, attachments->pAttachments + attachments->attachmentCount);
         {
             std::lock_guard lock(mutex_);
             const auto found = real_.find(key);
             if (found != real_.end()) {
-                out = *begin; out.framebuffer = found->second->handle;
+                out = *begin; out.framebuffer = found->second->handle; out.pNext = native_next;
                 return ResolveResult::Resolved;
             }
         }
@@ -116,6 +125,11 @@ ImagelessFramebufferManager::ResolveResult ImagelessFramebufferManager::resolve(
         info.renderPass = record->pass;
         info.attachmentCount = uint32_t(key.views.size()); info.pAttachments = key.views.data();
         info.width = record->width; info.height = record->height; info.layers = record->layers;
+        std::vector<VkImageView> native_views;
+        const auto view_status = vkfix::MultiviewAttachments::get().lower_single_layer_depth_views(
+            record->native.device, info, native_views);
+        if (view_status != VK_SUCCESS) return ResolveResult::Failed;
+        if (!native_views.empty()) info.pAttachments = native_views.data();
         VkFramebuffer framebuffer{};
         const auto status = created->native.create(created->native.device, &info, nullptr, &framebuffer);
         if (status != VK_SUCCESS) {
@@ -130,7 +144,7 @@ ImagelessFramebufferManager::ResolveResult ImagelessFramebufferManager::resolve(
             // A simultaneous resolve may have published an equivalent native
             // object. Its unused duplicate is destroyed after leaving the lock.
             const auto chosen = real_.emplace(std::move(key), created).first->second;
-            out = *begin; out.framebuffer = chosen->handle;
+            out = *begin; out.framebuffer = chosen->handle; out.pNext = native_next;
         }
         return ResolveResult::Resolved;
     } catch (const std::bad_alloc&) {

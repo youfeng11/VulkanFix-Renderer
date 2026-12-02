@@ -748,5 +748,7 @@ if(VULKAN_FIX_BUILD_REGRESSION_TESTS)
     vkfix_sanitize_test(compatibility_regression_test)
     add_executable(vertex_store_gpu_test EXCLUDE_FROM_ALL tests/vertex_store_gpu_test.cpp)
     target_include_directories(vertex_store_gpu_test BEFORE PRIVATE $<TARGET_PROPERTY:vulkan_fix,INCLUDE_DIRECTORIES>)
-    target_link_libraries(vertex_store_gpu_test PRIVATE vulkan_fix SPIRV-Tools-static ${LOG_LIB} vulkan dl)
+    target_link_libraries(vertex_store_gpu_test PRIVATE
+        vulkan_fix vulkanfix_shader SPIRV-Tools-static ${LOG_LIB} vulkan dl)
+    target_link_options(vertex_store_gpu_test PRIVATE $<${VKFIX_RELEASE_CONFIG}:-flto=thin>)
 endif()

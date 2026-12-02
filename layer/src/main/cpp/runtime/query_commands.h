@@ -14,12 +14,18 @@ public:
     void reset(VkCommandBuffer, VkQueryPool, uint32_t, uint32_t);
     void begin_indexed(VkCommandBuffer, VkQueryPool, uint32_t, VkQueryControlFlags, uint32_t);
     void end_indexed(VkCommandBuffer, VkQueryPool, uint32_t, uint32_t);
+    void bind_feedback(VkCommandBuffer, uint32_t, uint32_t, const VkBuffer*, const VkDeviceSize*, const VkDeviceSize*);
     void begin_feedback(VkCommandBuffer, uint32_t, uint32_t, const VkBuffer*, const VkDeviceSize*);
     void end_feedback(VkCommandBuffer, uint32_t, uint32_t, const VkBuffer*, const VkDeviceSize*);
+    void bind_feedback_address(VkCommandBuffer, uint32_t, uint32_t, const VkBindTransformFeedbackBuffer2InfoEXT*);
+    void begin_feedback_address(VkCommandBuffer, uint32_t, uint32_t, const VkBindTransformFeedbackBuffer2InfoEXT*);
+    void end_feedback_address(VkCommandBuffer, uint32_t, uint32_t, const VkBindTransformFeedbackBuffer2InfoEXT*);
     void begin_conditional(VkCommandBuffer, const VkConditionalRenderingBeginInfoEXT*);
     void end_conditional(VkCommandBuffer);
 private:
     void block(VkCommandBuffer, bool);
+    bool begin_feedback_scope(VkCommandBuffer);
+    void end_feedback_scope(VkCommandBuffer, bool deferred);
     QueryCommandsContext context_;
 };
 }

@@ -95,8 +95,12 @@ public:
     void dispatch_query_reset(VkCommandBuffer, VkQueryPool, uint32_t, uint32_t);
     void dispatch_query_begin_indexed(VkCommandBuffer cmd, VkQueryPool pool, uint32_t query, VkQueryControlFlags flags, uint32_t index);
     void dispatch_query_end_indexed(VkCommandBuffer cmd, VkQueryPool pool, uint32_t query, uint32_t index);
+    void dispatch_query_bind_feedback(VkCommandBuffer cmd, uint32_t first, uint32_t count, const VkBuffer* buffers, const VkDeviceSize* offsets, const VkDeviceSize* sizes);
     void dispatch_query_begin_feedback(VkCommandBuffer cmd, uint32_t first, uint32_t count, const VkBuffer* buffers, const VkDeviceSize* offsets);
     void dispatch_query_end_feedback(VkCommandBuffer cmd, uint32_t first, uint32_t count, const VkBuffer* buffers, const VkDeviceSize* offsets);
+    void dispatch_query_bind_feedback_address(VkCommandBuffer, uint32_t, uint32_t, const VkBindTransformFeedbackBuffer2InfoEXT*);
+    void dispatch_query_begin_feedback_address(VkCommandBuffer, uint32_t, uint32_t, const VkBindTransformFeedbackBuffer2InfoEXT*);
+    void dispatch_query_end_feedback_address(VkCommandBuffer, uint32_t, uint32_t, const VkBindTransformFeedbackBuffer2InfoEXT*);
     void dispatch_query_begin_conditional(VkCommandBuffer cmd, const VkConditionalRenderingBeginInfoEXT* info);
     void dispatch_query_end_conditional(VkCommandBuffer cmd);
     void dispatch_state_blend_constants(VkCommandBuffer commandBuffer, const float blendConstants[4]);
@@ -303,6 +307,7 @@ public:
         uint32_t set,
         const void* pData);
 
+    void dispatch_get_device_image_memory_requirements(VkDevice, const VkDeviceImageMemoryRequirements*, VkMemoryRequirements2*);
     VkResult dispatch_create_image(
         VkDevice device,
         const VkImageCreateInfo* pCreateInfo,
@@ -377,6 +382,12 @@ public:
     void dispatch_cmd_bind_sets2(VkCommandBuffer cmd, const VkBindDescriptorSetsInfo* info, const char* name);
     void dispatch_cmd_push_constants2(VkCommandBuffer cmd, const VkPushConstantsInfo* info, const char* name);
     void dispatch_cmd_bind_index2(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, VkIndexType type, const char* name);
+    void dispatch_cmd_set_primitive_restart_index(VkCommandBuffer cmd, uint32_t index);
+    void dispatch_cmd_set_primitive_restart_enable(VkCommandBuffer cmd, VkBool32 enabled, const char* name);
+    void dispatch_cmd_set_primitive_topology(VkCommandBuffer cmd, VkPrimitiveTopology topology, const char* name);
+    void dispatch_cmd_set_vertex_input(VkCommandBuffer cmd, uint32_t binding_count,
+        const VkVertexInputBindingDescription2EXT*, uint32_t attribute_count,
+        const VkVertexInputAttributeDescription2EXT*);
     void dispatch_cmd_set_scissor(VkCommandBuffer, uint32_t, uint32_t, const VkRect2D*);
     void dispatch_cmd_bind_pipeline(
         VkCommandBuffer commandBuffer,
@@ -690,6 +701,10 @@ public:
         VkCommandBuffer commandBuffer,
         const VkSubpassEndInfo* pSubpassEndInfo);
 
+    void dispatch_cmd_draw_indirect_byte_count(VkCommandBuffer, uint32_t instances, uint32_t first_instance,
+                                             VkBuffer, VkDeviceSize offset, uint32_t counter_offset, uint32_t stride);
+    void dispatch_cmd_draw_indirect_byte_count_address(VkCommandBuffer, uint32_t, uint32_t,
+        const VkBindTransformFeedbackBuffer2InfoEXT*, uint32_t, uint32_t);
     void dispatch_cmd_draw_indirect_count(
         VkCommandBuffer commandBuffer,
         VkBuffer buffer,

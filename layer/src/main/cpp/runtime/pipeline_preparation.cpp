@@ -1,6 +1,7 @@
 #include "pipeline_preparation.h"
 #include "core/specialized_shader_stages.h"
 #include "core/multiview_pipelines.h"
+#include "core/vertex_store_emulator.h"
 #include "backend/shader_capabilities.h"
 #include "modules/vulkan_1_3/dynamic_rendering.h"
 #include <algorithm>
@@ -12,7 +13,8 @@ VkResult PipelinePreparation::prepare_multiview(uint32_t count,
     std::vector<vkfix::InputPNextCopy>& chains) {
     const auto& context = context_;
     const auto device = context.device;
-    if (!infos || !context.replay_attachments || !context.rendering_module || !context.rendering_module->is_enabled())
+    if (!infos || !context.rendering_module || !context.rendering_module->is_enabled() ||
+        (!context.replay_attachments && !VertexStoreEmulator::get().enabled(device)))
         return VK_SUCCESS;
     try {
         auto module = static_cast<DynamicRenderingModule*>(context.rendering_module);

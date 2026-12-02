@@ -3,7 +3,9 @@
 #include "multiview_pipeline_layouts.h"
 #include "layout_compat.h"
 #include "volume_attachment.h"
+#include "vertex_store_emulator.h"
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 
 namespace vkfix {
@@ -29,12 +31,31 @@ struct MultiviewCommands::Recording {
             for (const auto& binding : bindings) binding.second->release();
         }
     };
+    struct DepthStaging {
+        std::shared_ptr<MultiviewViewResources> source;
+        std::unique_ptr<VolumeAttachment> image;
+        std::shared_ptr<MultiviewViewResources> replacement;
+        MultiviewFramebufferResources::Views views;
+        std::shared_ptr<MultiviewFramebufferResources> framebuffer;
+        std::shared_ptr<MultiviewFramebufferResources> original_framebuffer;
+        uint32_t index = VK_ATTACHMENT_UNUSED;
+        bool transient = false;
+    };
+    struct TransientFramebuffer {
+        std::vector<std::unique_ptr<DepthStaging>> stages;
+        MultiviewFramebufferResources::Views views;
+        AttachmentReplayScope::Bindings bindings;
+        std::shared_ptr<MultiviewFramebufferResources> framebuffer;
+        std::vector<std::shared_ptr<MultiviewFramebufferResources>> prior_framebuffers;
+    };
     using Action = pipe::RecordedCommand;
     std::mutex mutex;
     VkDevice device;
     VkCommandPool pool;
     Callbacks callbacks;
     bool native_aspects, alive = true, scope = false, inherited = false;
+    bool dynamic_inheritance = false, dynamic_secondary = false;
+    bool conditional_open = false, inherits_conditional = false;
     VkResult error = VK_SUCCESS;
     uint32_t subpass = 0;
     std::shared_ptr<MultiviewPassResources> pass;
@@ -66,8 +87,203 @@ struct MultiviewCommands::Recording {
     std::vector<Action> state_actions;
     MultiviewDescriptorArena arena;
     std::vector<std::unique_ptr<VolumePass>> volumes;
+    std::vector<std::unique_ptr<DepthStaging>> depth_staging;
+    std::vector<std::unique_ptr<TransientFramebuffer>> transient_framebuffers;
+    std::array<TransientFramebuffer*, 32> transient_views{};
     VolumePass* volume = nullptr;
     void fail(VkResult status) { if (error == VK_SUCCESS) error = status; }
+    bool needs_depth_staging(const MultiviewViewResources& source, uint32_t stage, uint32_t view, bool plain = false) const {
+        const auto base = source.info().subresourceRange.baseArrayLayer;
+        return base || (view && (plain || view >= 3 || !pass->native_view_mask(stage, view)));
+    }
+    static VkImageAspectFlags depth_aspects(const VkImageViewCreateInfo& info) {
+        if (info.format == VK_FORMAT_D16_UNORM_S8_UINT || info.format == VK_FORMAT_D24_UNORM_S8_UINT ||
+            info.format == VK_FORMAT_D32_SFLOAT_S8_UINT)
+            return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+        return info.subresourceRange.aspectMask;
+    }
+    std::unique_ptr<DepthStaging> create_depth_staging(const std::shared_ptr<MultiviewViewResources>& source,
+                                                       uint32_t index, bool transient) {
+        auto staged = std::make_unique<DepthStaging>();
+        staged->source = source;
+        staged->index = index;
+        staged->transient = transient;
+        VolumeAttachmentPlan allocation;
+        allocation.volume = *source->image();
+        allocation.extent = framebuffer->extent();
+        allocation.format = source->info().format;
+        allocation.layers = 1;
+        allocation.aspects = depth_aspects(source->info());
+        const auto status = VolumeAttachment::create(device, callbacks.physical, allocation, staged->image, callbacks.requirements2);
+        if (status != VK_SUCCESS) { fail(status); return nullptr; }
+
+        auto staged_image = std::make_shared<MultiviewImage>(staged->image->image());
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = staged_image->handle;
+        vi.format = allocation.format;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.subresourceRange = {allocation.aspects, 0, 1, 0, 1};
+        staged->replacement = std::make_shared<MultiviewViewResources>(device, vi, staged_image, nullptr);
+        return staged;
+    }
+    std::shared_ptr<MultiviewFramebufferResources> create_staged_framebuffer(const MultiviewFramebufferResources::Views& views) {
+        VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+        fb.width = framebuffer->extent().width;
+        fb.height = framebuffer->extent().height;
+        fb.layers = framebuffer->layers(); fb.attachmentCount = uint32_t(views.size());
+        return std::make_shared<MultiviewFramebufferResources>(device, fb, views);
+    }
+    void prepare_transient_staging(bool force_single_layer = false) {
+        if (!force_single_layer) transient_views.fill(nullptr);
+        const auto plan = pass->plan();
+        if (!plan->multiview) return;
+        const auto end = force_single_layer ? subpass + 1 : plan->subpasses.size();
+        for (uint32_t s = force_single_layer ? subpass : 0; s < end; ++s) {
+            const auto& sub = plan->subpasses[s];
+            if (!sub.depth || !sub.depth_resolve || sub.depth->attachment == VK_ATTACHMENT_UNUSED) continue;
+            const auto index = sub.depth->attachment;
+            const auto& source = attachments.at(index);
+            if (!source || !source->image() || !(source->image()->native_usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT))
+                continue;
+            for (uint32_t view = 0; view < 32; ++view) {
+                if (!(sub.view_mask & (uint32_t(1) << view)) || !needs_depth_staging(*source, s, view, force_single_layer)) continue;
+                auto*& group = transient_views[view];
+                if (group && group->views[index] != source) continue;
+                // A transient surface first used by an earlier subpass has no
+                // transferable contents unless it already used a replacement.
+                if (force_single_layer && plan->lifetimes[index].first[view] != s) {
+                    fail(VK_ERROR_FEATURE_NOT_PRESENT);
+                    return;
+                }
+                const auto aspects = depth_aspects(source->info());
+                const auto& desc = plan->attachments[index];
+                const bool retain_depth = (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+                    (desc.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD || desc.storeOp == VK_ATTACHMENT_STORE_OP_STORE);
+                const bool retain_stencil = (aspects & VK_IMAGE_ASPECT_STENCIL_BIT) &&
+                    (desc.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_LOAD || desc.stencilStoreOp == VK_ATTACHMENT_STORE_OP_STORE);
+                if (retain_depth || retain_stencil || volume || desc.flags || !callbacks.barrier || !callbacks.physical ||
+                    source->info().format != source->image()->format) {
+                    fail(VK_ERROR_FEATURE_NOT_PRESENT);
+                    return;
+                }
+                if (!group) {
+                    auto owned = std::make_unique<TransientFramebuffer>();
+                    owned->views = attachments;
+                    group = owned.get();
+                    transient_framebuffers.push_back(std::move(owned));
+                } else if (group->framebuffer) {
+                    group->prior_framebuffers.push_back(std::move(group->framebuffer));
+                }
+                auto staged = create_depth_staging(source, index, true);
+                if (!staged) return;
+                group->views[index] = staged->replacement;
+                group->bindings.emplace_back(source, staged->replacement);
+                group->stages.push_back(std::move(staged));
+            }
+        }
+        for (auto* group : transient_views)
+            if (group && !group->framebuffer) group->framebuffer = create_staged_framebuffer(group->views);
+    }
+    DepthStaging* prepare_depth_staging(const MultiviewFramebufferResources::Views& views,
+        const MultiviewPassPlan::Chunk& chunk, uint32_t view, const TransientFramebuffer* transient, bool single_layer) {
+        if (!pass->plan()->multiview || !chunk.depth_resolve || !chunk.depth || volume ||
+            chunk.depth->attachment == VK_ATTACHMENT_UNUSED) return nullptr;
+        const auto index = chunk.original_attachments.at(chunk.depth->attachment);
+        const auto& source = attachments.at(index);
+        if (!source || !source->image() || views[index] != source || !needs_depth_staging(*source, subpass, view, transient || single_layer))
+            return nullptr;
+        if (!source->image()->depth_staging_transfer || source->info().format != source->image()->format ||
+            !callbacks.copy_image || !callbacks.barrier || !callbacks.physical) {
+            fail(VK_ERROR_FEATURE_NOT_PRESENT);
+            return nullptr;
+        }
+        const auto& original_fb = transient ? transient->framebuffer : framebuffer;
+        for (const auto& backing : depth_staging)
+            if (backing->source == source && backing->original_framebuffer == original_fb && backing->index == index)
+                return backing.get();
+        auto staged = create_depth_staging(source, index, false);
+        if (!staged) return nullptr;
+        staged->original_framebuffer = original_fb;
+        staged->views = views;
+        staged->views[index] = staged->replacement;
+        staged->framebuffer = create_staged_framebuffer(staged->views);
+        auto* result = staged.get();
+        depth_staging.push_back(std::move(staged));
+        return result;
+    }
+    void transfer_depth_staging(VkCommandBuffer cmd, const DepthStaging& staged, const MultiviewPassPlan::Chunk& chunk,
+                                uint32_t view, bool first, bool importing) {
+        const auto entry = std::find(chunk.original_attachments.begin(), chunk.original_attachments.end(), staged.index);
+        if (entry == chunk.original_attachments.end()) return;
+        const auto index = uint32_t(entry - chunk.original_attachments.begin());
+        const auto& desc = chunk.attachments[index];
+        const auto* stencil = !chunk.stencil_attachments.empty() && chunk.stencil_attachments[index].sType ?
+            &chunk.stencil_attachments[index] : nullptr;
+        const auto& source = *staged.source->image();
+        const auto scratch = staged.image->image().handle;
+        const auto& range = staged.source->info().subresourceRange;
+        const auto source_layer = range.baseArrayLayer + view;
+        const auto aspects = staged.image->plan().aspects;
+        const auto transition = [&](VkImage image, VkImageAspectFlags mask, uint32_t mip, uint32_t layer,
+                                    VkImageLayout old_layout, VkImageLayout new_layout) {
+            if (new_layout == VK_IMAGE_LAYOUT_UNDEFINED || new_layout == VK_IMAGE_LAYOUT_PREINITIALIZED) return;
+            VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            b.image = image; b.subresourceRange = {mask, mip, 1, layer, 1};
+            b.oldLayout = old_layout; b.newLayout = new_layout;
+            b.srcAccessMask = b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            callbacks.barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                0, 0, nullptr, 0, nullptr, 1, &b);
+        };
+        VkImageAspectFlags copies = 0;
+        if (importing ? desc.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD : desc.storeOp == VK_ATTACHMENT_STORE_OP_STORE)
+            copies |= VK_IMAGE_ASPECT_DEPTH_BIT;
+        if (importing ? desc.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_LOAD : desc.stencilStoreOp == VK_ATTACHMENT_STORE_OP_STORE)
+            copies |= VK_IMAGE_ASPECT_STENCIL_BIT;
+        const auto transfer_aspects = [&](VkImageAspectFlags mask, VkImageLayout initial, VkImageLayout final) {
+            if (staged.transient) {
+                // The replacement retains this view's contents across chunks.
+                // A discardable transient source must never be used in a copy.
+                if (importing && first) transition(scratch, mask, 0, 0, VK_IMAGE_LAYOUT_UNDEFINED, initial);
+                if (!importing && initial != final)
+                    transition(source.handle, mask, range.baseMipLevel, source_layer, initial, final);
+                return;
+            }
+            const auto copy_aspects = copies & mask;
+            if (copy_aspects) {
+                const auto src_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                const auto dst_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                transition(source.handle, mask, range.baseMipLevel, source_layer, initial, importing ? src_layout : dst_layout);
+                transition(scratch, mask, 0, 0, importing ? VK_IMAGE_LAYOUT_UNDEFINED : final, importing ? dst_layout : src_layout);
+                VkImageCopy regions[2]{};
+                uint32_t count = 0;
+                for (const auto bit : {VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_STENCIL_BIT}) {
+                    if (!(copy_aspects & bit)) continue;
+                    auto& region = regions[count++];
+                    region.srcSubresource = {bit, range.baseMipLevel, source_layer, 1};
+                    region.dstSubresource = {bit, 0, 0, 1};
+                    if (!importing) std::swap(region.srcSubresource, region.dstSubresource);
+                    region.srcOffset = region.dstOffset = {area.offset.x, area.offset.y, 0};
+                    region.extent = {area.extent.width, area.extent.height, 1};
+                }
+                callbacks.copy_image(cmd, importing ? source.handle : scratch, src_layout,
+                    importing ? scratch : source.handle, dst_layout, count, regions);
+                transition(source.handle, mask, range.baseMipLevel, source_layer, importing ? src_layout : dst_layout,
+                    importing ? initial : final);
+                if (importing) transition(scratch, mask, 0, 0, dst_layout, initial);
+            } else if (importing) {
+                transition(scratch, mask, 0, 0, VK_IMAGE_LAYOUT_UNDEFINED, initial);
+            } else if (initial != final) {
+                transition(source.handle, mask, range.baseMipLevel, source_layer, initial, final);
+            }
+        };
+        if (stencil) {
+            if (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) transfer_aspects(VK_IMAGE_ASPECT_DEPTH_BIT, desc.initialLayout, desc.finalLayout);
+            transfer_aspects(VK_IMAGE_ASPECT_STENCIL_BIT, stencil->stencilInitialLayout, stencil->stencilFinalLayout);
+        } else {
+            transfer_aspects(aspects, desc.initialLayout, desc.finalLayout);
+        }
+    }
     void prepare_volumes(VkCommandBuffer cmd) {
         if (std::none_of(attachments.begin(),attachments.end(),[](const auto& source) {
             return source && source->image() && source->image()->emulated_attachment;
@@ -157,6 +373,12 @@ struct MultiviewCommands::Recording {
             }
             const auto mask = plan->all_views & ~used;
             const auto image = attachments[a] ? attachments[a]->image() : nullptr;
+            const auto* stencil = !plan->stencil_attachments.empty() && plan->stencil_attachments[a].sType ?
+                &plan->stencil_attachments[a] : nullptr;
+            if (stencil && image && (image->type == VK_IMAGE_TYPE_3D || image->linear_aliases)) {
+                fail(VK_ERROR_FEATURE_NOT_PRESENT);
+                return;
+            }
             if (image && image->linear_aliases) {
                 linear_attachments.push_back(a);
                 // Once initialized, every backing stays GENERAL. Logical
@@ -203,10 +425,19 @@ struct MultiviewCommands::Recording {
                 if (status != VK_SUCCESS) { fail(status); return; }
                 continue;
             }
-            if (!mask || initial == final) continue;
+            if (!mask || (initial == final && (!stencil || stencil->stencilInitialLayout == stencil->stencilFinalLayout)))
+                continue;
             if (!attachments[a]) { fail(VK_ERROR_FEATURE_NOT_PRESENT); return; }
-            const auto status = attachments[a]->layout_barriers(mask, used != 0, initial, final, final_transitions,
-                plan->multiview ? 0 : framebuffer->layers());
+            const auto layers = plan->multiview ? 0u : framebuffer->layers();
+            VkResult status = VK_SUCCESS;
+            if (!stencil || plan->attachments[a].format != VK_FORMAT_S8_UINT) {
+                status = attachments[a]->layout_barriers(mask, used != 0, initial, final, final_transitions,
+                    layers, stencil ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u);
+            }
+            if (status == VK_SUCCESS && stencil) {
+                status = attachments[a]->layout_barriers(mask, used != 0, stencil->stencilInitialLayout,
+                    stencil->stencilFinalLayout, final_transitions, layers, VK_IMAGE_ASPECT_STENCIL_BIT);
+            }
             if (status != VK_SUCCESS) { fail(status); return; }
         }
         if (!linear_attachments.empty()) prepare_alias_dependencies();
@@ -284,10 +515,10 @@ struct MultiviewCommands::Recording {
                 0, 1, &memory, 0, nullptr, 0, nullptr);
         }
     }
-    VkResult replay(VkCommandBuffer cmd, uint32_t view, size_t begin, size_t end) {
+    VkResult replay(VkCommandBuffer cmd, uint32_t view, size_t begin, size_t end, uint32_t layers) {
         if (!alive) return VK_ERROR_FEATURE_NOT_PRESENT;
         if (error != VK_SUCCESS) return error;
-        return pipe::replay_segment(actions, begin, end, cmd, view);
+        return pipe::replay_segment(actions, begin, end, cmd, view, layers);
     }
     void repair_resolves(VkCommandBuffer cmd, uint32_t view, const MultiviewPassPlan::Chunk& chunk) {
         if (!callbacks.repair_resolve || !callbacks.barrier || chunk.resolves.empty()) return;
@@ -366,6 +597,12 @@ struct MultiviewCommands::Recording {
         PassReplayGuard pass_guard(!pass->plan()->multiview);
         AttachmentReplayScope attachment_scope(volume ? &volume->bindings : nullptr);
         try {
+            const bool single_layer = std::any_of(actions.begin(), actions.end(),
+                [](const auto& action) { return action.requires_single_layer; });
+            if (single_layer) {
+                prepare_transient_staging(true);
+                if (error != VK_SUCCESS) return;
+            }
             const auto begins = std::count_if(actions.begin(), actions.end(), [](const auto& action) {
                 return action.split && action.query_delta > 0;
             });
@@ -394,12 +631,40 @@ struct MultiviewCommands::Recording {
                 VkRenderPass native_pass{}; VkFramebuffer native_fb{};
                 const std::vector<uint32_t> no_proxies;
                 const auto& proxies = volume ? volume->indices : no_proxies;
-                auto status = pass->native_pass(subpass, view, first, last, native_aspects, native_pass, manual_layouts,proxies,linear_attachments);
-                if (status != VK_SUCCESS) { fail(status); break; }
-                status = framebuffer->native_framebuffer(pass, subpass, view, first, last, native_aspects,
-                    volume ? volume->native_attachments : attachments,native_fb,manual_layouts,proxies,linear_attachments);
-                if (status != VK_SUCCESS) { fail(status); break; }
                 const auto chunk = pass->plan()->chunk(subpass, view, first, last, manual_layouts,proxies,linear_attachments);
+                auto* transient = transient_views[view];
+                std::vector<uint32_t> staged_indices;
+                if (transient) {
+                    for (const auto& stage : transient->stages)
+                        if (std::find(chunk.original_attachments.begin(), chunk.original_attachments.end(), stage->index) !=
+                            chunk.original_attachments.end()) staged_indices.push_back(stage->index);
+                    if (staged_indices.empty()) transient = nullptr;
+                }
+                const auto& views = transient ? transient->views : volume ? volume->native_attachments : attachments;
+                auto* staged = prepare_depth_staging(views, chunk, view, transient, single_layer);
+                if (error != VK_SUCCESS) break;
+                if (staged) staged_indices.push_back(staged->index);
+                const bool storable = VertexStoreEmulator::get().enabled(device) &&
+                    std::all_of(chunk.original_attachments.begin(), chunk.original_attachments.end(), [&](uint32_t index) {
+                        const auto& attachment = views.at(index);
+                        return attachment && attachment->image();
+                    });
+                std::shared_ptr<MultiviewPassResources> vertex_pass;
+                auto status = pass->native_pass(subpass, view, first, last, native_aspects, native_pass,
+                    manual_layouts,proxies,linear_attachments,storable ? &vertex_pass : nullptr, single_layer || !staged_indices.empty());
+                if (status != VK_SUCCESS) { fail(status); break; }
+                const auto& backing = staged ? staged->framebuffer : transient ? transient->framebuffer : framebuffer;
+                status = backing->native_framebuffer(pass, subpass, view, first, last, native_aspects,
+                    staged ? staged->views : views, native_fb, manual_layouts, proxies, linear_attachments,
+                    staged_indices, single_layer);
+                if (status != VK_SUCCESS) { fail(status); break; }
+                if (staged) transfer_depth_staging(cmd, *staged, chunk, view, first, true);
+                if (transient) {
+                    for (const auto& stage : transient->stages) {
+                        const bool first_use = pass->plan()->lifetimes[stage->index].first[view] == subpass;
+                        transfer_depth_staging(cmd, *stage, chunk, view, first && first_use, true);
+                    }
+                }
                 status = transfer_volumes(cmd,view,chunk,true);
                 if (status != VK_SUCCESS) { fail(status); break; }
                 auto values = chunk.clear_values(uint32_t(clears.size()), clears.data());
@@ -408,13 +673,28 @@ struct MultiviewCommands::Recording {
                 if (group) { devices = *group; devices.pDeviceRenderAreas = device_areas.data(); info.pNext = &devices; }
                 info.renderPass = native_pass; info.framebuffer = native_fb; info.renderArea = area;
                 info.clearValueCount = uint32_t(values.size()); info.pClearValues = values.data();
-                callbacks.begin(cmd, &info, VK_SUBPASS_CONTENTS_INLINE);
+                ScopedVertexStorePass vertex_scope(device, native_pass, vertex_pass);
+                AttachmentReplayScope input_views(transient ? &transient->bindings : AttachmentReplayScope::current());
+                const bool use_pass2 = !single_layer && staged_indices.empty() && pass->native_view_mask(subpass, view) != 0;
+                if (use_pass2 && (!callbacks.begin2 || !callbacks.end2)) { fail(VK_ERROR_INITIALIZATION_FAILED); break; }
+                const VkSubpassBeginInfo begin_info{VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO, nullptr, VK_SUBPASS_CONTENTS_INLINE};
+                const VkSubpassEndInfo end_info{VK_STRUCTURE_TYPE_SUBPASS_END_INFO};
+                if (use_pass2) callbacks.begin2(cmd, &info, &begin_info);
+                else callbacks.begin(cmd, &info, VK_SUBPASS_CONTENTS_INLINE);
+                const auto close = [&] {
+                    if (use_pass2) callbacks.end2(cmd, &end_info);
+                    else callbacks.end(cmd);
+                };
                 // Always close the physical pass, including descriptor/pipeline
                 // preparation failures, so the real EndCommandBuffer can run.
-                try { status = replay(cmd, view, begin, end); }
-                catch (...) { callbacks.end(cmd); throw; }
-                callbacks.end(cmd);
+                try { status = replay(cmd, view, begin, end, use_pass2 ? 2u : 1u); }
+                catch (...) { close(); throw; }
+                close();
                 if (status != VK_SUCCESS) { fail(status); break; }
+                if (staged) transfer_depth_staging(cmd, *staged, chunk, view, first, false);
+                if (transient)
+                    for (const auto& stage : transient->stages)
+                        transfer_depth_staging(cmd, *stage, chunk, view, first, false);
                 status = transfer_volumes(cmd,view,chunk,false);
                 if (status != VK_SUCCESS) { fail(status); break; }
                 repair_resolves(cmd,view,chunk);
@@ -453,22 +733,44 @@ std::shared_ptr<MultiviewCommands::Recording> MultiviewCommands::acquire(VkComma
 void MultiviewCommands::retire(const std::shared_ptr<Recording>& record) {
     std::lock_guard<std::mutex> lock(record->mutex);
     if (record->scope) { record->scope = false; active_.fetch_sub(1, std::memory_order_release); }
+    if (record->dynamic_secondary) {
+        record->dynamic_secondary = false;
+        active_.fetch_sub(1, std::memory_order_release);
+    }
     record->alive = false; record->actions.clear(); record->state_actions.clear(); record->arena.release();
     record->pass.reset(); record->framebuffer.reset(); record->attachments.clear();
     record->final_transitions.clear(); record->subpass_transitions.clear(); record->post_subpass_transitions.clear(); record->manual_layouts.clear(); record->linear_attachments.clear(); record->alias_initializations.clear(); record->alias_incoming.clear(); record->alias_outgoing.clear();
     record->volume = nullptr; record->volumes.clear();
+    record->depth_staging.clear();
+    record->transient_views.fill(nullptr);
+    record->transient_framebuffers.clear();
 }
 VkResult MultiviewCommands::begin(VkDevice device, VkCommandBuffer cmd, VkCommandPool pool,
-    const VkCommandBufferBeginInfo& info, bool aspects, Callbacks callbacks) {
+    const VkCommandBufferBeginInfo& info, bool aspects, Callbacks callbacks, bool dynamic_inheritance) {
     forget(cmd);
     try {
         auto record = std::make_shared<Recording>();
         record->device = device; record->pool = pool; record->native_aspects = aspects; record->callbacks = callbacks;
-        if ((info.flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) && info.pInheritanceInfo) {
+        if (info.pInheritanceInfo &&
+            (dynamic_inheritance || (info.flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT))) {
+            for (auto node = static_cast<const VkBaseInStructure*>(info.pInheritanceInfo->pNext); node; node = node->pNext) {
+                if (node->sType == VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT) {
+                    record->inherits_conditional =
+                        reinterpret_cast<const VkCommandBufferInheritanceConditionalRenderingInfoEXT*>(node)->conditionalRenderingEnable;
+                    break;
+                }
+            }
+        }
+        if (dynamic_inheritance) {
+            record->dynamic_inheritance = record->inherited = record->scope = true;
+        } else if ((info.flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) && info.pInheritanceInfo) {
             record->pass = MultiviewRenderPasses::get().acquire(device, info.pInheritanceInfo->renderPass);
-            if (record->pass && record->pass->emulated()) {
+            if (record->pass && (record->pass->emulated() ||
+                (VertexStoreEmulator::get().enabled(device) && record->pass->supports_secondary_replay()))) {
                 record->inherited = record->scope = true; record->subpass = info.pInheritanceInfo->subpass;
-                if (info.pInheritanceInfo->pNext) record->fail(VK_ERROR_FEATURE_NOT_PRESENT);
+                for (auto node = static_cast<const VkBaseInStructure*>(info.pInheritanceInfo->pNext); node; node = node->pNext)
+                    if (node->sType != VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT)
+                        record->fail(VK_ERROR_FEATURE_NOT_PRESENT);
             } else record->pass.reset();
         }
         std::lock_guard<std::mutex> lock(mutex_);
@@ -480,14 +782,41 @@ VkResult MultiviewCommands::begin(VkDevice device, VkCommandBuffer cmd, VkComman
         return VK_SUCCESS;
     } catch (const std::bad_alloc&) { return VK_ERROR_OUT_OF_HOST_MEMORY; }
 }
-bool MultiviewCommands::begin_pass(VkCommandBuffer cmd, const VkRenderPassBeginInfo* info, VkSubpassContents) {
+bool MultiviewCommands::begin_dynamic_secondary(VkCommandBuffer cmd, const VkRenderingInfo& info) {
+    if (replaying() || info.flags != VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT ||
+        info.viewMask || info.pNext) return false;
+    auto record = acquire(cmd);
+    auto& vertex_store = VertexStoreEmulator::get();
+    if (!record || !vertex_store.enabled(record->device) || vertex_store.secondary_command_buffer(cmd)) return false;
+    std::lock_guard<std::mutex> lock(record->mutex);
+    if (!record->alive || record->scope || record->dynamic_secondary) return false;
+    record->dynamic_secondary = true;
+    active_.fetch_add(1, std::memory_order_release);
+    return true;
+}
+void MultiviewCommands::end_dynamic_secondary(VkCommandBuffer cmd) {
+    if (replaying() || !active_.load(std::memory_order_acquire)) return;
+    auto record = acquire(cmd);
+    if (!record) return;
+    std::lock_guard<std::mutex> lock(record->mutex);
+    if (record->dynamic_secondary) {
+        record->dynamic_secondary = false;
+        active_.fetch_sub(1, std::memory_order_release);
+    }
+}
+bool MultiviewCommands::begin_pass(VkCommandBuffer cmd, const VkRenderPassBeginInfo* info, VkSubpassContents contents) {
     if (replaying() || !info) return false;
     auto record = acquire(cmd); if (!record) return false;
     auto pass = MultiviewRenderPasses::get().acquire(record->device, info->renderPass);
-    if (!pass || !pass->emulated()) return false;
+    const bool secondary = contents == VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS ||
+                           contents == VK_SUBPASS_CONTENTS_INLINE_AND_SECONDARY_COMMAND_BUFFERS_KHR;
+    if (!pass || (!pass->emulated() &&
+        !(secondary && VertexStoreEmulator::get().enabled(record->device) && pass->supports_secondary_replay())))
+        return false;
     std::lock_guard<std::mutex> lock(record->mutex);
     if (!record->scope) { record->scope = true; active_.fetch_add(1, std::memory_order_release); }
     record->pass = std::move(pass); record->subpass = 0; record->area = info->renderArea; record->actions.clear();
+    record->conditional_open = false;
     record->clears.clear(); record->group.reset(); record->device_areas.clear();
     record->final_transitions.clear(); record->subpass_transitions.clear(); record->post_subpass_transitions.clear(); record->manual_layouts.clear(); record->linear_attachments.clear(); record->alias_initializations.clear(); record->alias_incoming.clear(); record->alias_outgoing.clear();
     record->alias_dependencies = false;
@@ -514,6 +843,7 @@ bool MultiviewCommands::begin_pass(VkCommandBuffer cmd, const VkRenderPassBeginI
         record->fail(MultiviewAttachments::get().capture_framebuffer(record->device, *info, record->framebuffer, record->attachments));
         if (record->error == VK_SUCCESS) record->prepare_transitions();
         if (record->error == VK_SUCCESS) record->prepare_volumes(cmd);
+        if (record->error == VK_SUCCESS) record->prepare_transient_staging();
     } catch (const std::bad_alloc&) { record->fail(VK_ERROR_OUT_OF_HOST_MEMORY); }
     return true;
 }
@@ -522,6 +852,7 @@ bool MultiviewCommands::next_subpass(VkCommandBuffer cmd, VkSubpassContents) {
     auto record = acquire(cmd); if (!record) return false;
     std::lock_guard<std::mutex> lock(record->mutex);
     if (!record->scope || record->inherited) return false;
+    if (record->conditional_open) record->fail(VK_ERROR_FEATURE_NOT_PRESENT);
     record->flush(cmd); record->actions.clear(); ++record->subpass;
     try { record->actions = record->state_actions; }
     catch (const std::bad_alloc&) { record->fail(VK_ERROR_OUT_OF_HOST_MEMORY); }
@@ -532,13 +863,14 @@ bool MultiviewCommands::end_pass(VkCommandBuffer cmd) {
     auto record = acquire(cmd); if (!record) return false;
     std::lock_guard<std::mutex> lock(record->mutex);
     if (!record->scope || record->inherited) return false;
+    if (record->conditional_open) record->fail(VK_ERROR_FEATURE_NOT_PRESENT);
     record->flush(cmd); record->emit_transitions(cmd, record->final_transitions); record->actions.clear(); record->scope = false;
     record->pass.reset(); record->framebuffer.reset(); record->attachments.clear();
     record->final_transitions.clear(); record->subpass_transitions.clear(); record->post_subpass_transitions.clear(); record->manual_layouts.clear(); record->linear_attachments.clear(); record->alias_initializations.clear(); record->alias_incoming.clear(); record->alias_outgoing.clear();
     record->alias_dependencies = false;
     active_.fetch_sub(1, std::memory_order_release); return true;
 }
-bool MultiviewCommands::capture_impl(VkCommandBuffer cmd, bool state, void* data, Replay(*factory)(void*, MultiviewDescriptorArena&), bool split, int query_delta) {
+bool MultiviewCommands::capture_impl(VkCommandBuffer cmd, bool state, void* data, Replay(*factory)(void*, MultiviewDescriptorArena&, bool&), bool split, int query_delta) {
     if (replaying() || !(state ? tracked_ : active_).load(std::memory_order_acquire)) return false;
     auto record = acquire(cmd); if (!record) return false;
     std::lock_guard<std::mutex> lock(record->mutex);
@@ -546,7 +878,9 @@ bool MultiviewCommands::capture_impl(VkCommandBuffer cmd, bool state, void* data
     if ((!capturing && !state) || !record->alive) return false;
     if (record->error != VK_SUCCESS) return capturing;
     try {
-        Recording::Action action{state, factory(data, record->arena), split, {}, query_delta};
+        bool single_layer = false;
+        Recording::Action action{state, factory(data, record->arena, single_layer), split, {}, query_delta};
+        action.requires_single_layer = single_layer;
         if (state) record->state_actions.push_back(action);
         if (capturing) record->actions.push_back(std::move(action));
     }
@@ -560,17 +894,66 @@ bool MultiviewCommands::capture_impl(VkCommandBuffer cmd, bool state, void* data
 bool MultiviewCommands::unsupported(VkCommandBuffer cmd) {
     return capture(cmd, false, [] { throw std::runtime_error("multiview command requires an additional lowering"); return Replay{}; });
 }
+bool MultiviewCommands::capture_conditional(VkCommandBuffer cmd, bool begin, Replay action, Replay cleanup) {
+    if (replaying() || !active_.load(std::memory_order_acquire)) return false;
+    auto record = acquire(cmd);
+    if (!record) return false;
+    std::lock_guard<std::mutex> lock(record->mutex);
+    if (!record->scope || !record->alive) return false;
+    if (record->error != VK_SUCCESS) return true;
+    if (!action || (begin && !cleanup) || begin == record->conditional_open) {
+        record->fail(VK_ERROR_FEATURE_NOT_PRESENT);
+        return true;
+    }
+    try {
+        Recording::Action entry{false, std::move(action)};
+        entry.conditional_delta = begin ? 1 : -1;
+        if (begin) {
+            entry.cleanup = std::move(cleanup);
+            entry.conditional_snapshot = std::make_shared<VkBuffer>(VK_NULL_HANDLE);
+        }
+        record->actions.push_back(std::move(entry));
+        record->conditional_open = begin;
+    } catch (const std::bad_alloc&) { record->fail(VK_ERROR_OUT_OF_HOST_MEMORY); }
+    return true;
+}
 bool MultiviewCommands::execute(VkCommandBuffer cmd, uint32_t count, const VkCommandBuffer* children, const Replay& after_secondary) {
     if (replaying() || !active_.load(std::memory_order_acquire)) return false;
     auto parent = acquire(cmd); if (!parent) return false;
-    { std::lock_guard<std::mutex> lock(parent->mutex); if (!parent->scope) return false; }
+    bool capturing, dynamic, conditional;
+    {
+        std::lock_guard<std::mutex> lock(parent->mutex);
+        capturing = parent->scope;
+        dynamic = parent->dynamic_secondary;
+        conditional = capturing && parent->conditional_open;
+    }
+    conditional |= VertexStoreEmulator::get().conditional_active(cmd);
+    if (!capturing && !dynamic) {
+        // A captured secondary has no native draws. A parent that cannot
+        // replay it must report a recording error instead of executing it empty.
+        for (uint32_t i = 0; i < count; ++i) {
+            auto child = acquire(children[i]);
+            if (!child || child == parent) continue;
+            bool inherited;
+            { std::lock_guard<std::mutex> lock(child->mutex); inherited = child->inherited; }
+            if (inherited) {
+                std::lock_guard<std::mutex> lock(parent->mutex);
+                parent->fail(VK_ERROR_FEATURE_NOT_PRESENT);
+                return true;
+            }
+        }
+        return false;
+    }
     try {
         std::vector<Recording::Action> expanded;
         for (uint32_t i = 0; i < count; ++i) {
             auto child = acquire(children[i]);
             if (!child || child == parent) throw std::runtime_error("untracked multiview secondary");
             std::lock_guard<std::mutex> lock(child->mutex);
-            if (!child->inherited || !child->alive) throw std::runtime_error("invalid multiview secondary");
+            if (!child->inherited || !child->alive || child->dynamic_inheritance != dynamic)
+                throw std::runtime_error("incompatible inherited secondary");
+            if (conditional && !child->inherits_conditional)
+                throw std::runtime_error("secondary does not inherit conditional rendering");
             // Also retain/validate empty secondary streams. Each wrapper owns
             // the source identity and serializes access to its descriptor arena.
             expanded.push_back({true, [child](VkCommandBuffer, uint32_t) {
@@ -587,10 +970,24 @@ bool MultiviewCommands::execute(VkCommandBuffer cmd, uint32_t count, const VkCom
                         return replay(target, view);
                     };
                 };
-                expanded.push_back({action.state, wrap(action.replay), action.split, wrap(action.within), action.query_delta,
-                    action.query_pool, action.query_index, action.cleanup});
+                if (conditional && action.conditional_delta)
+                    throw std::runtime_error("secondary cannot replace an inherited conditional scope");
+                auto copy = action;
+                copy.replay = wrap(action.replay);
+                copy.within = wrap(action.within);
+                if (copy.conditional_snapshot) copy.conditional_snapshot = std::make_shared<VkBuffer>(VK_NULL_HANDLE);
+                expanded.push_back(std::move(copy));
             }
             if (after_secondary) expanded.push_back({true, after_secondary});
+        }
+        if (dynamic) {
+            ReplayGuard replay_guard;
+            PassReplayGuard pass_guard(true);
+            const auto status = pipe::replay_segment(expanded, 0, expanded.size(), cmd, 0);
+            std::lock_guard<std::mutex> lock(parent->mutex);
+            parent->state_actions.clear();
+            parent->fail(status);
+            return true;
         }
         std::lock_guard<std::mutex> lock(parent->mutex);
         if (parent->inherited) { parent->fail(VK_ERROR_FEATURE_NOT_PRESENT); return true; }
@@ -653,7 +1050,7 @@ bool MultiviewCommands::capture_query(VkCommandBuffer cmd, VkQueryPool pool, uin
     if (record->error != VK_SUCCESS) return true;
     try {
         if (!finish || (beginning && !start)) throw std::runtime_error("missing query callback");
-        const auto mask = record->pass->plan()->replay_mask(record->subpass);
+        const auto mask = record->pass ? record->pass->plan()->replay_mask(record->subpass) : 1u;
         auto index = [=](uint32_t view) { return query + uint32_t(__builtin_popcount(mask & ((uint32_t(1) << view) - 1))); };
         Replay cleanup = [=](VkCommandBuffer target, uint32_t view) { finish(target, pool, index(view)); return VK_SUCCESS; };
         Replay replay = beginning ? Replay([=](VkCommandBuffer target, uint32_t view) { start(target, pool, index(view), flags); return VK_SUCCESS; }) : cleanup;
@@ -661,7 +1058,7 @@ bool MultiviewCommands::capture_query(VkCommandBuffer cmd, VkQueryPool pool, uin
         // native passes so the same query can span transfer-backed attachment
         // synchronization between physical chunks without restarting/count loss.
         // Multiview retains independent, in-pass query scopes for each view.
-        const bool outside = !record->pass->plan()->multiview;
+        const bool outside = record->pass && !record->pass->plan()->multiview;
         record->actions.push_back({false, std::move(replay), outside, {}, beginning ? 1 : -1, pool, query, beginning ? cleanup : Replay{}});
     } catch (const std::bad_alloc&) { record->fail(VK_ERROR_OUT_OF_HOST_MEMORY); }
     catch (const std::exception&) { record->fail(VK_ERROR_FEATURE_NOT_PRESENT); }
@@ -678,7 +1075,7 @@ bool MultiviewCommands::timestamp(VkCommandBuffer cmd, VkPipelineStageFlagBits s
     auto record = acquire(cmd); if (!record) return false;
     return capture(cmd, false, [&] {
         if (!callback) throw std::runtime_error("missing timestamp callback");
-        const auto mask = record->pass->plan()->replay_mask(record->subpass);
+        const auto mask = record->pass ? record->pass->plan()->replay_mask(record->subpass) : 1u;
         return [=](VkCommandBuffer target, uint32_t view) {
             callback(target, stage, pool, query + uint32_t(__builtin_popcount(mask & ((uint32_t(1) << view) - 1))));
             return VK_SUCCESS;

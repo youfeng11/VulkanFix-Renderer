@@ -30,6 +30,11 @@ public:
     void bind_sets2(VkCommandBuffer, const VkBindDescriptorSetsInfo*, const char* native_name);
     void push_constants2(VkCommandBuffer, const VkPushConstantsInfo*, const char* native_name);
     void bind_index2(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, VkIndexType, const char* native_name);
+    void set_primitive_restart_index(VkCommandBuffer, uint32_t index);
+    void set_primitive_restart_enable(VkCommandBuffer, VkBool32 enabled, const char* name);
+    void set_primitive_topology(VkCommandBuffer, VkPrimitiveTopology topology, const char* name);
+    void set_vertex_input(VkCommandBuffer, uint32_t binding_count, const VkVertexInputBindingDescription2EXT*,
+                          uint32_t attribute_count, const VkVertexInputAttributeDescription2EXT*);
     void viewport_count(VkCommandBuffer, uint32_t, const VkViewport*, const char* native_name);
     void scissor_count(VkCommandBuffer, uint32_t, const VkRect2D*, const char* native_name);
     void discard_enable(VkCommandBuffer, VkBool32, const char* native_name);

@@ -10,26 +10,27 @@ class VertexInputSnapshot {
 public:
     struct Copy {
         VkBuffer source;
-        VkDeviceSize size, destination;
+        VkDeviceSize offset, size, destination;
     };
     explicit VertexInputSnapshot(VkDeviceSize max_range)
         : limit(std::min<VkDeviceSize>(max_range, UINT32_MAX)) {}
 
-    bool append(VkBuffer buffer, VkDeviceSize buffer_size, VkDeviceSize offset, uint32_t& address) {
-        if (!buffer || offset >= buffer_size || size > limit) return false;
+    bool append(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize bytes, uint32_t& address) {
+        if (!buffer || !bytes || bytes > UINT64_MAX - offset || size > limit) return false;
         for (uint32_t i = 0; i < copy_count; ++i) {
-            if (copies[i].source == buffer) {
-                if (copies[i].size != buffer_size) return false;
-                address = uint32_t(copies[i].destination + offset);
+            const auto& copy = copies[i];
+            if (copy.source == buffer && offset >= copy.offset && offset - copy.offset <= copy.size &&
+                bytes <= copy.size - (offset - copy.offset)) {
+                address = uint32_t(copy.destination + (offset - copy.offset));
                 return true;
             }
         }
         // Check before addition/alignment; shader byte addresses are 32-bit.
-        if (copy_count == copies.size() || buffer_size > limit - size) return false;
-        const VkDeviceSize aligned_size = (buffer_size + 3) & ~VkDeviceSize(3);
+        if (copy_count == copies.size() || bytes > limit - size) return false;
+        const VkDeviceSize aligned_size = (bytes + 3) & ~VkDeviceSize(3);
         if (aligned_size > limit - size) return false;
-        address = uint32_t(size + offset);
-        copies[copy_count++] = {buffer, buffer_size, size};
+        address = uint32_t(size);
+        copies[copy_count++] = {buffer, offset, bytes, size};
         size += aligned_size;
         return true;
     }

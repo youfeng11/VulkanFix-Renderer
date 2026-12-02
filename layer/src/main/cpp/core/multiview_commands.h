@@ -16,12 +16,18 @@ public:
         PFN_vkCmdResolveImage repair_resolve = nullptr;
         VkPhysicalDevice physical = VK_NULL_HANDLE;
         PFN_vkGetImageMemoryRequirements2 requirements2 = nullptr;
+        PFN_vkCmdBeginRenderPass2 begin2 = nullptr;
+        PFN_vkCmdEndRenderPass2 end2 = nullptr;
+        PFN_vkCmdCopyImage copy_image = nullptr;
     };
     static MultiviewCommands& get();
     static bool replaying();
     static bool replaying_multiview();
     bool has_active_recordings() const { return !replaying() && active_.load(std::memory_order_acquire) != 0; }
-    VkResult begin(VkDevice, VkCommandBuffer, VkCommandPool, const VkCommandBufferBeginInfo&, bool native_aspects, Callbacks);
+    VkResult begin(VkDevice, VkCommandBuffer, VkCommandPool, const VkCommandBufferBeginInfo&,
+                   bool native_aspects, Callbacks, bool dynamic_inheritance = false);
+    bool begin_dynamic_secondary(VkCommandBuffer, const VkRenderingInfo&);
+    void end_dynamic_secondary(VkCommandBuffer);
     bool begin_pass(VkCommandBuffer, const VkRenderPassBeginInfo*, VkSubpassContents);
     bool next_subpass(VkCommandBuffer, VkSubpassContents);
     bool end_pass(VkCommandBuffer);
@@ -32,13 +38,15 @@ public:
     void forget_pool(VkDevice, VkCommandPool);
     void forget_device(VkDevice);
     bool unsupported(VkCommandBuffer);
+    bool capture_conditional(VkCommandBuffer, bool begin, Replay action, Replay cleanup = {});
     // The factory executes only when capturing. Native/ordinary command paths
     // allocate no temporary vectors or std::functions for this test.
     template<class Factory> bool capture(VkCommandBuffer cmd, bool state, Factory&& factory, bool split = false, int query_delta = 0) {
         using F = std::remove_reference_t<Factory>;
         return capture_impl(cmd, state, const_cast<void*>(static_cast<const void*>(&factory)),
-            [](void* ptr, MultiviewDescriptorArena& arena) -> Replay {
-                if constexpr (std::is_invocable_v<F, MultiviewDescriptorArena&>) return (*static_cast<F*>(ptr))(arena);
+            [](void* ptr, MultiviewDescriptorArena& arena, bool& single_layer) -> Replay {
+                if constexpr (std::is_invocable_v<F, bool&>) return (*static_cast<F*>(ptr))(single_layer);
+                else if constexpr (std::is_invocable_v<F, MultiviewDescriptorArena&>) return (*static_cast<F*>(ptr))(arena);
                 else return (*static_cast<F*>(ptr))();
             }, split, query_delta);
     }
@@ -55,7 +63,7 @@ public:
 private:
     struct Recording;
     std::shared_ptr<Recording> acquire(VkCommandBuffer);
-    bool capture_impl(VkCommandBuffer, bool, void*, Replay(*)(void*, MultiviewDescriptorArena&), bool split, int query_delta);
+    bool capture_impl(VkCommandBuffer, bool, void*, Replay(*)(void*, MultiviewDescriptorArena&, bool&), bool split, int query_delta);
     bool capture_query(VkCommandBuffer, VkQueryPool, uint32_t, VkQueryControlFlags, PFN_vkCmdBeginQuery, PFN_vkCmdEndQuery, bool);
     void retire(const std::shared_ptr<Recording>&);
     std::mutex mutex_;

@@ -103,8 +103,8 @@ void DrawCommands::draw_indirect(
         return [=](VkCommandBuffer cmd, uint32_t) { replay(cmd, buffer, offset, drawCount, stride); return VK_SUCCESS; };
     })) return;
     if (context_.rendering_module) context_.rendering_module->before_draw(commandBuffer, 0, drawCount);
-    VertexStoreEmulator::get().indirect(commandBuffer);
-    if (VertexStoreEmulator::get().recording_error(commandBuffer) != VK_SUCCESS) return;
+    if (VertexStoreEmulator::get().draw_indirect(commandBuffer, buffer, offset, drawCount, stride, false))
+        return;
 
     TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
     if (context_.viewport_module && context_.viewport_module->is_enabled() &&
@@ -142,6 +142,43 @@ void DrawCommands::draw_indirect(
     }
 }
 
+void DrawCommands::draw_indirect_byte_count(VkCommandBuffer cmd, uint32_t instances, uint32_t first_instance,
+                                           VkBuffer counter, VkDeviceSize offset, uint32_t counter_offset, uint32_t stride,
+                                           PFN_vkCmdDrawIndirectByteCountEXT replay) {
+    if (vkfix::MultiviewCommands::get().capture(cmd, false, [=] {
+        return [=](VkCommandBuffer target, uint32_t) {
+            replay(target, instances, first_instance, counter, offset, counter_offset, stride);
+            return VK_SUCCESS;
+        };
+    })) return;
+    if (context_.rendering_module) context_.rendering_module->before_draw(cmd, 0, 1);
+    if (VertexStoreEmulator::get().draw_indirect_byte_count(cmd, instances, first_instance, counter,
+                                                          offset, counter_offset, stride)) return;
+    TBDRBarrierOptimizer::get().on_cmd_action(cmd);
+    const auto backend = context_.backend_for_command(context_.owner, cmd);
+    const auto native = context_.proc<PFN_vkCmdDrawIndirectByteCountEXT>(backend.device, "vkCmdDrawIndirectByteCountEXT");
+    if (native) native(cmd, instances, first_instance, counter, offset, counter_offset, stride);
+}
+
+void DrawCommands::draw_indirect_byte_count_address(VkCommandBuffer cmd, uint32_t instances, uint32_t first_instance,
+    const VkBindTransformFeedbackBuffer2InfoEXT* counter, uint32_t counter_offset, uint32_t stride,
+    PFN_vkCmdDrawIndirectByteCount2EXT replay) {
+    if (!counter) return;
+    if (vkfix::MultiviewCommands::get().capture(cmd, false, [=] {
+        return [=, info = *counter](VkCommandBuffer target, uint32_t) {
+            replay(target, instances, first_instance, &info, counter_offset, stride);
+            return VK_SUCCESS;
+        };
+    })) return;
+    if (context_.rendering_module) context_.rendering_module->before_draw(cmd, 0, 1);
+    if (VertexStoreEmulator::get().draw_indirect_byte_count(cmd, instances, first_instance, VK_NULL_HANDLE,
+                                                          0, counter_offset, stride, &counter->addressRange)) return;
+    TBDRBarrierOptimizer::get().on_cmd_action(cmd);
+    const auto backend = context_.backend_for_command(context_.owner, cmd);
+    const auto native = context_.proc<PFN_vkCmdDrawIndirectByteCount2EXT>(backend.device, "vkCmdDrawIndirectByteCount2EXT");
+    if (native) native(cmd, instances, first_instance, counter, counter_offset, stride);
+}
+
 void DrawCommands::draw_indexed_indirect(
     VkCommandBuffer commandBuffer,
     VkBuffer buffer,
@@ -154,8 +191,8 @@ void DrawCommands::draw_indexed_indirect(
         return [=](VkCommandBuffer cmd, uint32_t) { replay(cmd, buffer, offset, drawCount, stride); return VK_SUCCESS; };
     })) return;
     if (context_.rendering_module) context_.rendering_module->before_draw(commandBuffer, 0, drawCount);
-    VertexStoreEmulator::get().indirect(commandBuffer);
-    if (VertexStoreEmulator::get().recording_error(commandBuffer) != VK_SUCCESS) return;
+    if (VertexStoreEmulator::get().draw_indirect(commandBuffer, buffer, offset, drawCount, stride, true))
+        return;
 
     TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
     if (context_.viewport_module && context_.viewport_module->is_enabled() &&
@@ -200,12 +237,20 @@ void DrawCommands::draw_indirect_count(
     VkBuffer countBuffer,
     VkDeviceSize countBufferOffset,
     uint32_t maxDrawCount,
-    uint32_t stride
+    uint32_t stride,
+    PFN_vkCmdDrawIndirectCount replay
 ) {
-    if (vkfix::MultiviewCommands::get().unsupported(commandBuffer)) return;
+    if (vkfix::MultiviewCommands::get().capture(commandBuffer, false, [=] {
+        return [=](VkCommandBuffer cmd, uint32_t) {
+            if (!replay) return VK_ERROR_INITIALIZATION_FAILED;
+            replay(cmd, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
+            return VK_SUCCESS;
+        };
+    })) return;
     if (context_.rendering_module) context_.rendering_module->before_draw(commandBuffer, 0, maxDrawCount);
-    VertexStoreEmulator::get().indirect(commandBuffer);
-    if (VertexStoreEmulator::get().recording_error(commandBuffer) != VK_SUCCESS) return;
+    if (VertexStoreEmulator::get().draw_indirect(commandBuffer, buffer, offset, maxDrawCount, stride,
+                                                 false, countBuffer, countBufferOffset))
+        return;
 
     TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
     if (context_.viewport_module && context_.viewport_module->is_enabled() &&
@@ -233,12 +278,20 @@ void DrawCommands::draw_indexed_indirect_count(
     VkBuffer countBuffer,
     VkDeviceSize countBufferOffset,
     uint32_t maxDrawCount,
-    uint32_t stride
+    uint32_t stride,
+    PFN_vkCmdDrawIndexedIndirectCount replay
 ) {
-    if (vkfix::MultiviewCommands::get().unsupported(commandBuffer)) return;
+    if (vkfix::MultiviewCommands::get().capture(commandBuffer, false, [=] {
+        return [=](VkCommandBuffer cmd, uint32_t) {
+            if (!replay) return VK_ERROR_INITIALIZATION_FAILED;
+            replay(cmd, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
+            return VK_SUCCESS;
+        };
+    })) return;
     if (context_.rendering_module) context_.rendering_module->before_draw(commandBuffer, 0, maxDrawCount);
-    VertexStoreEmulator::get().indirect(commandBuffer);
-    if (VertexStoreEmulator::get().recording_error(commandBuffer) != VK_SUCCESS) return;
+    if (VertexStoreEmulator::get().draw_indirect(commandBuffer, buffer, offset, maxDrawCount, stride,
+                                                 true, countBuffer, countBufferOffset))
+        return;
 
     TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
     if (context_.viewport_module && context_.viewport_module->is_enabled() &&
@@ -335,13 +388,11 @@ void DrawCommands::draw_multi(VkCommandBuffer cmd, uint32_t count,
                                                              uint32_t first_instance,
                                                              uint32_t stride) {
     if (vkfix::MultiviewCommands::get().unsupported(cmd)) return;
+    if (VertexStoreEmulator::get().draw_multi(cmd, count, info, instances, first_instance, stride, false))
+        return;
     const auto backend = context_.backend_for_command(context_.owner,cmd);
     const auto device = backend.device;
-    if (VertexStoreEmulator::get().enabled(device)) {
-        VertexStoreEmulator::get().unsupported(
-            cmd, "VK_EXT_multi_draw is not implemented by vertex compute/replay");
-        return;
-    }
+    TBDRBarrierOptimizer::get().on_cmd_action(cmd);
     auto real =
         context_.proc<PFN_vkCmdDrawMultiEXT>(device,"vkCmdDrawMultiEXT");
     if (real)
@@ -352,13 +403,12 @@ void DrawCommands::draw_multi_indexed(
     VkCommandBuffer cmd, uint32_t count, const VkMultiDrawIndexedInfoEXT *info, uint32_t instances,
     uint32_t first_instance, uint32_t stride, const int32_t *vertex_offset) {
     if (vkfix::MultiviewCommands::get().unsupported(cmd)) return;
+    if (VertexStoreEmulator::get().draw_multi(cmd, count, info, instances, first_instance,
+                                             stride, true, vertex_offset))
+        return;
     const auto backend = context_.backend_for_command(context_.owner,cmd);
     const auto device = backend.device;
-    if (VertexStoreEmulator::get().enabled(device)) {
-        VertexStoreEmulator::get().unsupported(
-            cmd, "VK_EXT_multi_draw is not implemented by vertex compute/replay");
-        return;
-    }
+    TBDRBarrierOptimizer::get().on_cmd_action(cmd);
     auto real = context_.proc<PFN_vkCmdDrawMultiIndexedEXT>(device,"vkCmdDrawMultiIndexedEXT");
     if (real)
         real(cmd, count, info, instances, first_instance, stride, vertex_offset);

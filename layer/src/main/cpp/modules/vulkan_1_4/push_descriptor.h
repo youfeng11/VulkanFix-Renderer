@@ -43,6 +43,8 @@ class PushDescriptorModule : public IVulkanLayerModule {
     void on_post_create_device(VkPhysicalDevice physicalDevice, VkDevice device, VkResult result,
                                void *pUserData) override;
 
+    void use_snapshots_for_replay(VkDevice device);
+
     void on_destroy_device(VkDevice device) override;
 
     // 4. Descriptor Set Layout
@@ -125,6 +127,9 @@ class PushDescriptorModule : public IVulkanLayerModule {
                                      VkPipelineBindPoint point,
                                      const std::shared_ptr<PipelineLayout> &layout, uint32_t set,
                                      uint32_t write_count, const VkWriteDescriptorSet *writes);
+    void bind_snapshot(VkDevice device, VkCommandBuffer cmd, VkPipelineBindPoint point,
+                       VkPipelineLayout layout, uint32_t set, VkDescriptorSet snapshot,
+                       PFN_vkCmdBindDescriptorSets bind);
     VkDescriptorPool create_pool(VkDevice device, uint32_t maxSets);
     void reset_cmd_pools(VkCommandBuffer cmd);
     VkDescriptorSet fail_recording(VkCommandBuffer cmd, VkResult error);

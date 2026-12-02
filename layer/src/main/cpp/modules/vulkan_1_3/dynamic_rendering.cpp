@@ -10,6 +10,7 @@
 #include "core/multiview_attachments.h"
 #include "core/multiview_commands.h"
 #include "core/volume_attachment.h"
+#include "core/vertex_store_emulator.h"
 #include <string.h>
 #include <algorithm>
 
@@ -17,11 +18,14 @@ REGISTER_LAYER_MODULE(DynamicRenderingModule);
 static VkResult create_dynamic_pass(VkDevice device, const VkRenderPassCreateInfo& info,
                                    uint32_t viewMask, VkRenderPass& pass) {
     const auto routes = LayerManager::get().get_device_spirv_extensions(device);
-    if ((viewMask && !(routes & vkfix::NativeMultiview)) || !(routes & vkfix::NativeMaintenance1)) {
+    const bool vertex_multiview = viewMask && VertexStoreEmulator::get().enabled(device);
+    if (vertex_multiview || (viewMask && !(routes & vkfix::NativeMultiview)) || !(routes & vkfix::NativeMaintenance1)) {
         VkResult result = VK_SUCCESS;
+        const auto& dt = LayerManager::get().get_dispatch_table(device);
         if (vkfix::MultiviewRenderPasses::get().create_fallback(device, &info, nullptr, &pass,
                 (routes & vkfix::NativeInputAttachmentAspects) != 0, result,
-                (routes & vkfix::NativeDeviceGroup) != 0,!(routes & vkfix::NativeMaintenance1))) return result;
+                (routes & vkfix::NativeDeviceGroup) != 0, !(routes & vkfix::NativeMaintenance1), false,
+                dt.depth_stencil_resolve ? dt.CreateRenderPass2 : nullptr, (routes & vkfix::NativeMultiview) != 0)) return result;
     }
     const auto create = (PFN_vkCreateRenderPass)get_real_proc(get_last_instance(), device, "vkCreateRenderPass");
     return create ? create(device, &info, nullptr, &pass) : VK_ERROR_INITIALIZATION_FAILED;
@@ -51,6 +55,8 @@ size_t DynamicRenderingModule::PipelineRenderPassKeyHash::operator()(const Pipel
 size_t DynamicRenderingModule::DynamicRenderPassKeyHash::operator()(const DynamicRenderPassKey& k) const {
     size_t seed = std::hash<VkDevice>{}(k.device);
     hash_combine(seed, k.viewMask);
+    hash_combine(seed, k.stencilLayout);
+    hash_combine(seed, k.stencilResolveLayout);
     for (uint32_t i = 0; i < k.colorAttachmentCount; ++i) {
         const auto& a = k.colorAttachments[i];
         hash_combine(seed, (size_t)a.format);
@@ -74,6 +80,12 @@ size_t DynamicRenderingModule::DynamicRenderPassKeyHash::operator()(const Dynami
         const auto& a = k.resolveAttachments[i];
         hash_combine(seed, (size_t)a.format);
         hash_combine(seed, (size_t)a.initialLayout);
+    }
+    if (k.has_depth_stencil_resolve()) {
+        hash_combine(seed, k.depthResolveMode);
+        hash_combine(seed, k.stencilResolveMode);
+        hash_combine(seed, k.depthStencilResolveAttachment.format);
+        hash_combine(seed, k.depthStencilResolveAttachment.refLayout);
     }
     return seed;
 }
@@ -135,6 +147,38 @@ static VkImageLayout sanitize_depth_layout(VkImageLayout layout) {
         return VK_IMAGE_LAYOUT_UNDEFINED;
     }
     return VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+}
+
+static VkImageLayout subpass_depth_layout(VkImageLayout layout) {
+    switch (layout) {
+    case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:
+    case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+    case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
+    case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+        return VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+    case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL:
+    case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+    case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+    case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
+        return VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
+    default:
+        return VK_IMAGE_LAYOUT_UNDEFINED;
+    }
+}
+
+static VkImageLayout dynamic_stencil_layout(VkImageLayout layout) {
+    switch (layout) {
+    case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+    case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
+    case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
+        return VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL;
+    case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+    case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+    case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+        return VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL;
+    default:
+        return layout;
+    }
 }
 
 DynamicRenderingModule::DynamicRenderingModule() {
@@ -884,6 +928,7 @@ std::vector<VkAttachmentDescription> DynamicRenderingModule::DynamicRenderPassKe
     if (has_depth_stencil) append(depthStencilAttachment);
     for (const auto& a : resolveAttachments)
         if (a.refLayout != VK_IMAGE_LAYOUT_UNDEFINED) append(a);
+    if (has_depth_stencil_resolve()) append(depthStencilResolveAttachment);
     return result;
 }
 
@@ -1180,7 +1225,9 @@ bool DynamicRenderingModule::on_cmd_begin_rendering(
     if (!pRenderingInfo) return false;
     const auto policy = LayerManager::get().image_command_policy(device);
     if (is_device_native(device) && !policy.volume_sync()) return false;
-    const bool softwareMultiview = policy.replay_attachments;
+    const auto& dt = LayerManager::get().get_dispatch_table(device);
+    const bool softwareMultiview = policy.replay_attachments ||
+        (pRenderingInfo->viewMask && VertexStoreEmulator::get().enabled(device));
     try {
 
     uint32_t effectiveColorCount = 0;
@@ -1209,6 +1256,10 @@ bool DynamicRenderingModule::on_cmd_begin_rendering(
             rpKey.colorAttachments.clear();
             rpKey.has_depth_stencil = false;
             rpKey.depthStencilAttachment = {};
+            rpKey.depthStencilResolveAttachment = {};
+            rpKey.stencilLayout = rpKey.stencilResolveLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            rpKey.depthResolveMode = VK_RESOLVE_MODE_NONE;
+            rpKey.stencilResolveMode = VK_RESOLVE_MODE_NONE;
             rpKey.resolveAttachmentCount = 0;
             rpKey.resolveAttachments.clear();
             fbKey.views.clear();
@@ -1238,11 +1289,45 @@ bool DynamicRenderingModule::on_cmd_begin_rendering(
     std::vector<VkClearValue>& clearValues = scratch.clearValues;
 
     VkImageView dsView = VK_NULL_HANDLE;
-    if (pRenderingInfo->pDepthAttachment && pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE) {
-        dsView = pRenderingInfo->pDepthAttachment->imageView;
-    } else if (pRenderingInfo->pStencilAttachment && pRenderingInfo->pStencilAttachment->imageView != VK_NULL_HANDLE) {
-        dsView = pRenderingInfo->pStencilAttachment->imageView;
-    }
+    const auto* depth_attachment = pRenderingInfo->pDepthAttachment;
+    const auto* stencil_attachment = pRenderingInfo->pStencilAttachment;
+    if (depth_attachment && !depth_attachment->imageView) depth_attachment = nullptr;
+    if (stencil_attachment && !stencil_attachment->imageView) stencil_attachment = nullptr;
+    if (depth_attachment) dsView = depth_attachment->imageView;
+    else if (stencil_attachment) dsView = stencil_attachment->imageView;
+    const auto set_ds_layouts = [&](DynamicRenderPassKey::AttachmentDesc& desc, VkImageLayout& stencil,
+                                    VkImageLayout depth_layout, VkImageLayout stencil_layout) {
+        const auto depth_reference = subpass_depth_layout(depth_layout);
+        const bool separate = depth_reference != VK_IMAGE_LAYOUT_UNDEFINED && stencil_layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+            depth_layout != stencil_layout && dt.CreateRenderPass2 &&
+            dt.capabilities.supports(VK_API_VERSION_1_2, VK_KHR_SEPARATE_DEPTH_STENCIL_LAYOUTS_EXTENSION_NAME) &&
+            !LayoutCompat::get().is_emulated(device);
+        const auto first = depth_layout != VK_IMAGE_LAYOUT_UNDEFINED ? depth_layout : stencil_layout;
+        if (separate) {
+            stencil = dynamic_stencil_layout(stencil_layout);
+            // RenderPass2's reference uses the stencil extension only with a
+            // depth-only reference layout. Preserve the caller's external layouts.
+            desc.initialLayout = desc.finalLayout = first == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL ||
+                first == VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL ? depth_reference : first;
+            desc.refLayout = depth_reference;
+        } else {
+            desc.initialLayout = sanitize_depth_layout(first);
+            desc.refLayout = desc.initialLayout == VK_IMAGE_LAYOUT_UNDEFINED ?
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : desc.initialLayout;
+            desc.finalLayout = desc.refLayout;
+        }
+    };
+    const auto fixed_resolve = [&](const VkRenderingAttachmentInfo* attachment) {
+        constexpr VkResolveModeFlags modes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT | VK_RESOLVE_MODE_AVERAGE_BIT |
+            VK_RESOLVE_MODE_MIN_BIT | VK_RESOLVE_MODE_MAX_BIT;
+        return dt.depth_stencil_resolve && attachment && attachment->imageView && attachment->resolveImageView &&
+               (modes & attachment->resolveMode);
+    };
+    const auto* depth_resolve = fixed_resolve(pRenderingInfo->pDepthAttachment) ?
+        pRenderingInfo->pDepthAttachment : nullptr;
+    const auto* stencil_resolve = fixed_resolve(pRenderingInfo->pStencilAttachment) ?
+        pRenderingInfo->pStencilAttachment : nullptr;
+    const auto* depth_stencil_resolve = depth_resolve ? depth_resolve : stencil_resolve;
 
     bool has_resolves = false;
     for (uint32_t i = 0; i < colorCount; ++i) {
@@ -1269,7 +1354,6 @@ bool DynamicRenderingModule::on_cmd_begin_rendering(
         }
     }
     const bool capturePass = volumeAttachments || (pRenderingInfo->viewMask && softwareMultiview);
-
     // Acquire lock once for view metadata and cache lookups (concurrent multi-thread read)
     std::shared_lock<std::shared_mutex> readLock(m_rw_mutex);
 
@@ -1346,22 +1430,17 @@ bool DynamicRenderingModule::on_cmd_begin_rendering(
             dsDesc.samples = VK_SAMPLE_COUNT_1_BIT;
         }
 
-        if (pRenderingInfo->pDepthAttachment && pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE) {
-            dsDesc.loadOp = pRenderingInfo->pDepthAttachment->loadOp;
-            dsDesc.storeOp = pRenderingInfo->pDepthAttachment->storeOp;
-            dsDesc.initialLayout = sanitize_depth_layout(pRenderingInfo->pDepthAttachment->imageLayout);
+        if (depth_attachment) {
+            dsDesc.loadOp = depth_attachment->loadOp;
+            dsDesc.storeOp = depth_attachment->storeOp;
         }
-        if (pRenderingInfo->pStencilAttachment && pRenderingInfo->pStencilAttachment->imageView != VK_NULL_HANDLE) {
-            dsDesc.stencilLoadOp = pRenderingInfo->pStencilAttachment->loadOp;
-            dsDesc.stencilStoreOp = pRenderingInfo->pStencilAttachment->storeOp;
-            if (dsDesc.initialLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
-                dsDesc.initialLayout = sanitize_depth_layout(pRenderingInfo->pStencilAttachment->imageLayout);
-            }
+        if (stencil_attachment) {
+            dsDesc.stencilLoadOp = stencil_attachment->loadOp;
+            dsDesc.stencilStoreOp = stencil_attachment->storeOp;
         }
-
-        dsDesc.refLayout = (dsDesc.initialLayout == VK_IMAGE_LAYOUT_UNDEFINED) ?
-                           VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : dsDesc.initialLayout;
-        dsDesc.finalLayout = dsDesc.refLayout;
+        set_ds_layouts(dsDesc, rpKey.stencilLayout,
+            depth_attachment ? depth_attachment->imageLayout : VK_IMAGE_LAYOUT_UNDEFINED,
+            stencil_attachment ? stencil_attachment->imageLayout : VK_IMAGE_LAYOUT_UNDEFINED);
 
         depthRef.attachment = (uint32_t) fbViews.size();
         depthRef.layout = dsDesc.refLayout;
@@ -1424,6 +1503,45 @@ bool DynamicRenderingModule::on_cmd_begin_rendering(
         }
     }
 
+    VkAttachmentReference2 depth_stencil_resolve_ref{VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2};
+    if (depth_stencil_resolve) {
+        auto& desc = rpKey.depthStencilResolveAttachment;
+        const auto it = m_image_views.find(vkfix::DeviceObjectKey::make(device, depth_stencil_resolve->resolveImageView));
+        if (it == m_image_views.end()) {
+            readLock.unlock();
+            return vkfix::MultiviewCommands::get().record_error(commandBuffer, VK_ERROR_INITIALIZATION_FAILED);
+        }
+        desc.format = it->second.format;
+        const auto extent = it->second.extent;
+        if (extent.width && extent.height) {
+            min_att_w = min_att_w ? std::min(min_att_w, extent.width) : extent.width;
+            min_att_h = min_att_h ? std::min(min_att_h, extent.height) : extent.height;
+        }
+        set_ds_layouts(desc, rpKey.stencilResolveLayout,
+            depth_resolve ? depth_resolve->resolveImageLayout : VK_IMAGE_LAYOUT_UNDEFINED,
+            stencil_resolve ? stencil_resolve->resolveImageLayout : VK_IMAGE_LAYOUT_UNDEFINED);
+        if (depth_resolve) {
+            rpKey.depthResolveMode = depth_resolve->resolveMode;
+            desc.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            depth_stencil_resolve_ref.aspectMask |= VK_IMAGE_ASPECT_DEPTH_BIT;
+        }
+        if (stencil_resolve) {
+            rpKey.stencilResolveMode = stencil_resolve->resolveMode;
+            desc.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+            depth_stencil_resolve_ref.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+        }
+        depth_stencil_resolve_ref.attachment = uint32_t(fbViews.size());
+        depth_stencil_resolve_ref.layout = desc.refLayout;
+        fbViews.push_back(depth_stencil_resolve->resolveImageView);
+    }
+    const bool render_pass2 = rpKey.uses_render_pass2();
+    const bool replay_multiview = pRenderingInfo->viewMask && softwareMultiview;
+    if (render_pass2 && capturePass && (!replay_multiview || volumeAttachments)) {
+        readLock.unlock();
+        LOGE("DynamicRendering: attachment layouts require a native render pass");
+        return vkfix::MultiviewCommands::get().record_error(commandBuffer, VK_ERROR_FEATURE_NOT_PRESENT);
+    }
+
     // Framebuffer dimensions calculation (single-pass calculated min dimensions)
     uint32_t area_w = pRenderingInfo->renderArea.offset.x + pRenderingInfo->renderArea.extent.width;
     uint32_t area_h = pRenderingInfo->renderArea.offset.y + pRenderingInfo->renderArea.extent.height;
@@ -1472,7 +1590,7 @@ bool DynamicRenderingModule::on_cmd_begin_rendering(
     // Preserve query/transform-feedback scopes and caller-owned resolve work.
     const bool trackTiler = m_has_tiler_guard.load(std::memory_order_acquire) &&
         m_tiler_devices.count((uint64_t)(uintptr_t)device) != 0;
-    bool tilerEligible = trackTiler && !volumeAttachments &&
+    bool tilerEligible = trackTiler && !volumeAttachments && !render_pass2 &&
         !pRenderingInfo->flags && !pRenderingInfo->pNext && !pRenderingInfo->viewMask &&
         !fbViews.empty();
     auto storable = [&](const VkRenderingAttachmentInfo* attachment) {
@@ -1496,19 +1614,19 @@ bool DynamicRenderingModule::on_cmd_begin_rendering(
     readLock.unlock();
     VkRenderPass continuation = VK_NULL_HANDLE;
     if (tilerEligible) {
-        const auto& dt = LayerManager::get().get_dispatch_table(device);
         if (dt.CmdBeginRenderPass && dt.CmdEndRenderPass && dt.CmdPipelineBarrier)
             continuation = continuation_render_pass(device, rpKey, colorRefs,
                 dsView != VK_NULL_HANDLE ? &depthRef : nullptr, *pRenderingInfo);
     }
 
     const auto rememberTilerScope = [&] {
-        if (!trackTiler) return;
+        if (!trackTiler && !render_pass2) return;
         std::lock_guard<std::mutex> cmdLock(m_cmd_mutex);
         auto& state = m_cmd_rendering_states[(uint64_t)(uintptr_t)commandBuffer];
         state.device = device;
         state.is_rendering = true;
         state.legacy = false;
+        state.renderPass2 = render_pass2;
         state.activeRenderPass = renderPass;
         state.activeFramebuffer = framebuffer;
         state.continuation = continuation;
@@ -1540,10 +1658,36 @@ bool DynamicRenderingModule::on_cmd_begin_rendering(
             rpInfo.pNext = &multiview;
         }
 
-        VkResult res = create_dynamic_pass(device, rpInfo, pRenderingInfo->viewMask, renderPass);
+        VkSubpassDescriptionDepthStencilResolve resolve{VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE};
+        resolve.depthResolveMode = rpKey.depthResolveMode;
+        resolve.stencilResolveMode = rpKey.stencilResolveMode;
+        resolve.pDepthStencilResolveAttachment = &depth_stencil_resolve_ref;
+        const VkAttachmentReferenceStencilLayout stencil_ref{VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_STENCIL_LAYOUT,
+            nullptr, rpKey.stencilLayout};
+        const VkAttachmentReferenceStencilLayout stencil_resolve_ref{VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_STENCIL_LAYOUT,
+            nullptr, rpKey.stencilResolveLayout};
+        std::vector<VkAttachmentDescriptionStencilLayout> stencil_layouts;
+        if (rpKey.stencilLayout != VK_IMAGE_LAYOUT_UNDEFINED || rpKey.stencilResolveLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
+            stencil_layouts.resize(attachments.size());
+            if (rpKey.stencilLayout != VK_IMAGE_LAYOUT_UNDEFINED)
+                stencil_layouts[depthRef.attachment] = {VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_STENCIL_LAYOUT,
+                    nullptr, rpKey.stencilLayout, rpKey.stencilLayout};
+            if (rpKey.stencilResolveLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
+                stencil_layouts[depth_stencil_resolve_ref.attachment] = {VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_STENCIL_LAYOUT,
+                    nullptr, rpKey.stencilResolveLayout, rpKey.stencilResolveLayout};
+                depth_stencil_resolve_ref.pNext = &stencil_resolve_ref;
+            }
+        }
+        VkResult res = render_pass2 ?
+            vkfix::create_single_subpass_render_pass2(dt.CreateRenderPass2, device, rpInfo,
+                pRenderingInfo->viewMask, depth_stencil_resolve ? &resolve : nullptr, renderPass, {},
+                stencil_layouts, rpKey.stencilLayout != VK_IMAGE_LAYOUT_UNDEFINED ? &stencil_ref : nullptr,
+                replay_multiview ? std::optional(policy.native_routes &
+                    ~(dt.depth_stencil_resolve ? 0u : uint32_t(vkfix::NativeMultiview))) : std::nullopt) :
+            create_dynamic_pass(device, rpInfo, pRenderingInfo->viewMask, renderPass);
         if (res != VK_SUCCESS || renderPass == VK_NULL_HANDLE) {
             LOGE("DynamicRendering: failed to create renderPass: %d", res);
-            return softwareMultiview ? vkfix::MultiviewCommands::get().record_error(commandBuffer,
+            return (softwareMultiview || render_pass2) ? vkfix::MultiviewCommands::get().record_error(commandBuffer,
                 res == VK_SUCCESS ? VK_ERROR_INITIALIZATION_FAILED : res) : false;
         }
 
@@ -1638,10 +1782,12 @@ bool DynamicRenderingModule::on_cmd_begin_rendering(
     VkSubpassContents contents = (pRenderingInfo->flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT_KHR) ?
         VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS : VK_SUBPASS_CONTENTS_INLINE;
 
-    const auto& dt = LayerManager::get().get_dispatch_table(device);
     vku::cmd_begin_label(commandBuffer, "[VulkanFix] DynamicRendering Pass");
     if (capturePass && vkfix::MultiviewCommands::get().begin_pass(commandBuffer, &beginInfo, contents)) {
         // The recorder emits per-view native passes when this scope closes.
+    } else if (render_pass2) {
+        const VkSubpassBeginInfo subpass{VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO, nullptr, contents};
+        dt.CmdBeginRenderPass2(commandBuffer, &beginInfo, &subpass);
     } else if (dt.CmdBeginRenderPass) {
         dt.CmdBeginRenderPass(commandBuffer, &beginInfo, contents);
     } else {
@@ -1669,8 +1815,21 @@ bool DynamicRenderingModule::on_cmd_end_rendering(VkCommandBuffer commandBuffer)
     if (is_device_native(device) && !LayerManager::get().image_command_policy(device).volume_sync()) return false;
 
     const auto& dt = LayerManager::get().get_dispatch_table(device);
+    bool render_pass2 = false;
+    if (dt.CreateRenderPass2 || m_has_tiler_guard.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> cmdLock(m_cmd_mutex);
+        auto it = m_cmd_rendering_states.find((uint64_t)(uintptr_t)commandBuffer);
+        if (it != m_cmd_rendering_states.end()) {
+            render_pass2 = it->second.renderPass2;
+            it->second.renderPass2 = false;
+            it->second.is_rendering = false;
+        }
+    }
     if (vkfix::MultiviewCommands::get().end_pass(commandBuffer)) {
         // All physical view passes were closed by the replay recorder.
+    } else if (render_pass2) {
+        const VkSubpassEndInfo subpass{VK_STRUCTURE_TYPE_SUBPASS_END_INFO};
+        dt.CmdEndRenderPass2(commandBuffer, &subpass);
     } else if (dt.CmdEndRenderPass) {
         dt.CmdEndRenderPass(commandBuffer);
     } else {
@@ -1681,12 +1840,6 @@ bool DynamicRenderingModule::on_cmd_end_rendering(VkCommandBuffer commandBuffer)
         }
     }
     vku::cmd_end_label(commandBuffer);
-
-    if (m_has_tiler_guard.load(std::memory_order_acquire)) {
-        std::lock_guard<std::mutex> cmdLock(m_cmd_mutex);
-        auto it = m_cmd_rendering_states.find((uint64_t)(uintptr_t)commandBuffer);
-        if (it != m_cmd_rendering_states.end()) it->second.is_rendering = false;
-    }
 
     LOG_OPT_DEBUG("DynamicRendering: emulated vkCmdEndRenderingKHR for cmd %p", commandBuffer);
     return true;

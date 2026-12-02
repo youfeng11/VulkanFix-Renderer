@@ -4,6 +4,7 @@ class IVulkanLayerModule;
 namespace vkfix::runtime {
 struct DescriptorResourceDevice : DeviceContext {
     bool replay_layouts = false, translate_image_layouts = false;
+    bool replay_vertex_stores = false;
     IVulkanLayerModule* push_module = nullptr;
     IVulkanLayerModule* dispatch_module = nullptr;
     IVulkanLayerModule* template_module = nullptr;
@@ -34,7 +35,9 @@ private:
     template<class T> T entry(T function, const char* name) const {
         return function ? function : context_.proc<T>(context_.device,name);
     }
-    bool track() const { return !(context_.shader_routes & NativeMultiview) || context_.replay_layouts; }
+    bool track() const {
+        return !(context_.shader_routes & NativeMultiview) || context_.replay_layouts || context_.replay_vertex_stores;
+    }
     DescriptorResourceDevice context_;
 };
 }

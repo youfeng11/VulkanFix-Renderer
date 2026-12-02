@@ -1,6 +1,5 @@
 #include "image_resources.h"
 #include "core/layer_module.h"
-#include "core/vertex_store_emulator.h"
 #include "core/multiview_attachments.h"
 #include "core/volume_attachment.h"
 #include "core/image_usage.h"
@@ -11,6 +10,42 @@
 #include "core/vk_pnext.h"
 
 namespace vkfix::runtime {
+bool ImageResources::prepare_depth_staging_image(const VkImageCreateInfo& input, VkImageCreateInfo& output) {
+    constexpr VkImageUsageFlags transfers = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (!context_.native || !context_.native->depth_stencil_resolve || !context_.replay_attachments ||
+        !vkfix::is_multisample_depth_array(input) || (input.usage & transfers) == transfers)
+        return false;
+    if ((input.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) && !context_.vertex_stores)
+        return false;
+    output = input;
+    // A transient image cannot be transferred. Depth resolve staging can
+    // write back for a later LOAD, so eligible arrays use persistent memory.
+    output.usage = (input.usage & ~VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) | transfers;
+    if (!(context_.shader_routes & vkfix::NativeDeviceGroup))
+        output.flags &= ~VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT;
+    const auto query = proc<PFN_vkGetPhysicalDeviceImageFormatProperties>(VK_NULL_HANDLE,
+        "vkGetPhysicalDeviceImageFormatProperties");
+    VkImageFormatProperties supported{};
+    return query && query(context_.physical, output.format, output.imageType, output.tiling, output.usage,
+        output.flags, &supported) == VK_SUCCESS && (supported.sampleCounts & output.samples) &&
+        supported.maxArrayLayers >= output.arrayLayers && supported.maxMipLevels >= output.mipLevels &&
+        supported.maxExtent.width >= output.extent.width && supported.maxExtent.height >= output.extent.height &&
+        supported.maxExtent.depth >= output.extent.depth;
+}
+
+void ImageResources::device_requirements(const VkDeviceImageMemoryRequirements* info, VkMemoryRequirements2* output) {
+    const auto query = context_.native ? context_.native->GetDeviceImageMemoryRequirements : nullptr;
+    if (!query) return;
+    VkImageCreateInfo staging{};
+    if (info && info->pCreateInfo && prepare_depth_staging_image(*info->pCreateInfo, staging)) {
+        auto native = *info;
+        native.pCreateInfo = &staging;
+        query(context_.device, &native, output);
+    } else {
+        query(context_.device, info, output);
+    }
+}
+
 VkResult ImageResources::create_image(
     const VkImageCreateInfo* pCreateInfo,
     const VkAllocationCallbacks* pAllocator,
@@ -84,21 +119,30 @@ VkResult ImageResources::create_image(
         if (prepared != VK_SUCCESS) { if (pImage) *pImage = VK_NULL_HANDLE; return prepared; }
         native_info = &resolve_info;
     }
+    VkImageCreateInfo staging_info{};
+    const auto* without_staging = native_info;
+    if (native_info && prepare_depth_staging_image(*native_info, staging_info)) native_info = &staging_info;
     const auto image_requirements = native_info == &resolve_info &&
         ((resolve_source_info.usage ^ resolve_info.usage) & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) ?
         proc<PFN_vkGetImageMemoryRequirements>(device,"vkGetImageMemoryRequirements") : nullptr;
     VkResult res = linear_aliases ? (*pImage = linear_aliases->image(),VK_SUCCESS) : native_info == &resolve_info ? vkfix::create_msaa_resolve_image(device,resolve_source_info,
         resolve_info,pAllocator,pImage,real_fn,dt.DestroyImage,image_requirements) :
         real_fn(device,native_info,pAllocator,pImage);
+    if (res == VK_ERROR_FORMAT_NOT_SUPPORTED && native_info == &staging_info && !dt.GetDeviceImageMemoryRequirements) {
+        native_info = without_staging;
+        res = real_fn(device,native_info,pAllocator,pImage);
+    }
     if (res == VK_SUCCESS && pCreateInfo && pImage && *pImage &&
         (!(context_.shader_routes & vkfix::NativeMultiview) || context_.replay_attachments)) {
-        try { vkfix::MultiviewAttachments::get().remember_image(device, *pImage, *native_info,volume_attachment,linear_aliases); }
+        const bool persistent_transient_depth = native_info == &staging_info &&
+            (pCreateInfo->usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT);
+        try { vkfix::MultiviewAttachments::get().remember_image(device, *pImage, *native_info, volume_attachment,
+            linear_aliases, persistent_transient_depth); }
         catch (const std::bad_alloc&) {
             if (!linear_aliases) destroy_image(*pImage, pAllocator);
             *pImage = VK_NULL_HANDLE; return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
     }
-    if (res == VK_SUCCESS) VertexStoreEmulator::get().image(device, *pImage, pCreateInfo);
     if (res == VK_SUCCESS && pCreateInfo && pImage && *pImage != VK_NULL_HANDLE) {
         using ImageKind = vkfix::ImageSliceCopyRepair::ImageKind;
         const auto kind = vkfix::ImageSliceCopyRepair::image_kind(*native_info);
@@ -124,7 +168,6 @@ void ImageResources::destroy_image(
     const bool aliased = image_info && image_info->linear_aliases;
     vkfix::MultiviewAttachments::get().forget_image(device, image);
     vkfix::ImageSliceCopyRepair::get().forget_image(device, image);
-    VertexStoreEmulator::get().erase_image(device, image);
 
     if (context_.observer && context_.observer->is_enabled()) {
         context_.observer->on_destroy_image(device, image);
@@ -159,11 +202,13 @@ VkResult ImageResources::create_view(
     if (!real_fn) return VK_ERROR_INITIALIZATION_FAILED;
 
     std::shared_ptr<vkfix::VolumeAttachment> placeholder;
+    bool persistent_transient_depth = false;
     VkImage selected_parent{};
     VkImageViewCreateInfo native_view{};
     try {
     if (pCreateInfo) {
         const auto image = vkfix::MultiviewAttachments::get().acquire_image(device,pCreateInfo->image);
+        persistent_transient_depth = image && image->persistent_transient_depth;
         if (image && image->linear_aliases) {
             const auto* usage = vku::find_pnext<VkImageViewUsageCreateInfo>(pCreateInfo->pNext,VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO);
             const auto status = image->linear_aliases->view_image(pCreateInfo->format,usage ? usage->usage : image->native_usage,selected_parent);
@@ -189,10 +234,18 @@ VkResult ImageResources::create_view(
     } catch (const std::bad_alloc&) { if (pView) *pView = VK_NULL_HANDLE; return VK_ERROR_OUT_OF_HOST_MEMORY; }
     const auto* view_info = placeholder || selected_parent ? &native_view : pCreateInfo;
     vkfix::InputPNextCopy view_chain;
-    if (view_info && !(context_.shader_routes & vkfix::NativeInputAttachmentAspects) &&
-        vku::has_pnext(view_info->pNext,VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO)) {
-        const auto status = view_chain.copy(view_info->pNext,vkfix::InputChainKind::ImageViewCreate,false,VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO);
+    const bool native_view_usage = (context_.shader_routes & vkfix::NativeInputAttachmentAspects) != 0;
+    const auto* usage = view_info ? vku::find_pnext<VkImageViewUsageCreateInfo>(view_info->pNext,
+        VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO) : nullptr;
+    if (usage && (!native_view_usage || (persistent_transient_depth && (usage->usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)))) {
+        const bool keep_usage = native_view_usage && (usage->usage & ~VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT);
+        const auto omitted = keep_usage ? VK_STRUCTURE_TYPE_MAX_ENUM : VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
+        const auto status = view_chain.copy(view_info->pNext, vkfix::InputChainKind::ImageViewCreate, false, omitted);
         if (status != VK_SUCCESS) { if (pView) *pView = VK_NULL_HANDLE; return status; }
+        if (keep_usage) {
+            vku::find_pnext_mut<VkImageViewUsageCreateInfo>(view_chain.head(),
+                VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO)->usage &= ~VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+        }
         native_view = *view_info; native_view.pNext = view_chain.head(); view_info = &native_view;
     }
     VkResult res = real_fn(device, view_info, pAllocator, pView);
@@ -200,7 +253,7 @@ VkResult ImageResources::create_view(
         (!(context_.shader_routes & vkfix::NativeMultiview) || context_.replay_attachments)) {
         try {
             const auto status = vkfix::MultiviewAttachments::get().remember_view(device, *pView, *pCreateInfo,placeholder,
-                (context_.shader_routes & vkfix::NativeInputAttachmentAspects) != 0,selected_parent);
+                native_view_usage,selected_parent);
             if (status != VK_SUCCESS) {
                 destroy_view(*pView,pAllocator); *pView = VK_NULL_HANDLE; return status;
             }
@@ -210,7 +263,6 @@ VkResult ImageResources::create_view(
             *pView = VK_NULL_HANDLE; return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
     }
-    if (res == VK_SUCCESS) VertexStoreEmulator::get().view(device, *pView, pCreateInfo);
     if (res == VK_SUCCESS && pCreateInfo && pView && *pView != VK_NULL_HANDLE) {
         if (context_.observer && context_.observer->is_enabled()) {
             context_.observer->on_post_create_image_view(device, pCreateInfo, res, *pView);
@@ -226,7 +278,6 @@ void ImageResources::destroy_view(
     const auto device = context_.device;
     auto retained_view = vkfix::MultiviewAttachments::get().acquire_view(device,imageView);
     vkfix::MultiviewAttachments::get().forget_view(device, imageView);
-    VertexStoreEmulator::get().erase_view(device, imageView);
 
     if (context_.observer && context_.observer->is_enabled()) {
         context_.observer->on_destroy_image_view(device, imageView);

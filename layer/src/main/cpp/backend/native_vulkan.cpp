@@ -99,6 +99,10 @@ DeviceDispatchTable load_native_device(VkDevice device, DeviceCapabilities capab
     LOAD_PROC(DestroyPipelineLayout);
     LOAD_PROC(AllocateCommandBuffers);
     LOAD_PROC(FreeCommandBuffers);
+    if (nativeApi >= VK_API_VERSION_1_3)
+        LOAD_PROC(GetDeviceImageMemoryRequirements);
+    else if (enabled(VK_KHR_MAINTENANCE_4_EXTENSION_NAME))
+        LOAD_PROC_OPT(GetDeviceImageMemoryRequirements, "vkGetDeviceImageMemoryRequirementsKHR");
     LOAD_PROC(CreateImage);
     LOAD_PROC(DestroyImage);
     LOAD_PROC(CreateImageView);
@@ -153,6 +157,8 @@ DeviceDispatchTable load_native_device(VkDevice device, DeviceCapabilities capab
     }
     const bool nativeRenderPass2 = dt.CreateRenderPass2 && dt.CmdBeginRenderPass2 &&
                                   dt.CmdNextSubpass2 && dt.CmdEndRenderPass2;
+    dt.depth_stencil_resolve = nativeRenderPass2 &&
+        (nativeApi >= VK_API_VERSION_1_2 || enabled(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME));
     if (!nativeRenderPass2) {
         dt.CreateRenderPass2 = nullptr;
         dt.CmdBeginRenderPass2 = nullptr;

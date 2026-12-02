@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+namespace vkfix { class InputPNextCopy; }
 
 // Lowers imageless framebuffers to deferred native framebuffers. Metadata is
 // protected by mutex_; native creation and destruction run after releasing it.
@@ -20,7 +21,7 @@ public:
     VkResult create(const vkfix::backend::FramebufferDispatch&, const VkFramebufferCreateInfo*, VkFramebuffer*);
     bool destroy(VkDevice, VkFramebuffer);
     enum class ResolveResult { NotImageless, Resolved, Failed };
-    ResolveResult resolve(const VkRenderPassBeginInfo*, VkRenderPassBeginInfo&);
+    ResolveResult resolve(const VkRenderPassBeginInfo*, VkRenderPassBeginInfo&, vkfix::InputPNextCopy&);
     void on_destroy_image_view(VkDevice, VkImageView);
 private:
     ImagelessFramebufferManager() = default;

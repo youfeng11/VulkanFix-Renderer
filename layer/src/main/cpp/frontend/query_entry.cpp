@@ -37,12 +37,32 @@ VK_LAYER_EXPORT void VKAPI_CALL vkCmdEndQueryIndexedEXT(VkCommandBuffer cmd, VkQ
     LayerManager::get().dispatch_query_end_indexed(cmd,pool,query,index);
 }
 
+VK_LAYER_EXPORT void VKAPI_CALL vkCmdBindTransformFeedbackBuffersEXT(VkCommandBuffer cmd, uint32_t first, uint32_t count,
+                                                                    const VkBuffer* buffers, const VkDeviceSize* offsets, const VkDeviceSize* sizes) {
+    LayerManager::get().dispatch_query_bind_feedback(cmd,first,count,buffers,offsets,sizes);
+}
+
 VK_LAYER_EXPORT void VKAPI_CALL vkCmdBeginTransformFeedbackEXT(VkCommandBuffer cmd, uint32_t first, uint32_t count, const VkBuffer* buffers, const VkDeviceSize* offsets) {
     LayerManager::get().dispatch_query_begin_feedback(cmd,first,count,buffers,offsets);
 }
 
 VK_LAYER_EXPORT void VKAPI_CALL vkCmdEndTransformFeedbackEXT(VkCommandBuffer cmd, uint32_t first, uint32_t count, const VkBuffer* buffers, const VkDeviceSize* offsets) {
     LayerManager::get().dispatch_query_end_feedback(cmd,first,count,buffers,offsets);
+}
+
+VK_LAYER_EXPORT void VKAPI_CALL vkCmdBindTransformFeedbackBuffers2EXT(VkCommandBuffer cmd, uint32_t first, uint32_t count,
+                                                                     const VkBindTransformFeedbackBuffer2InfoEXT* infos) {
+    LayerManager::get().dispatch_query_bind_feedback_address(cmd, first, count, infos);
+}
+
+VK_LAYER_EXPORT void VKAPI_CALL vkCmdBeginTransformFeedback2EXT(VkCommandBuffer cmd, uint32_t first, uint32_t count,
+                                                               const VkBindTransformFeedbackBuffer2InfoEXT* infos) {
+    LayerManager::get().dispatch_query_begin_feedback_address(cmd, first, count, infos);
+}
+
+VK_LAYER_EXPORT void VKAPI_CALL vkCmdEndTransformFeedback2EXT(VkCommandBuffer cmd, uint32_t first, uint32_t count,
+                                                             const VkBindTransformFeedbackBuffer2InfoEXT* infos) {
+    LayerManager::get().dispatch_query_end_feedback_address(cmd, first, count, infos);
 }
 
 VK_LAYER_EXPORT void VKAPI_CALL vkCmdBeginConditionalRenderingEXT(VkCommandBuffer cmd, const VkConditionalRenderingBeginInfoEXT* info) {

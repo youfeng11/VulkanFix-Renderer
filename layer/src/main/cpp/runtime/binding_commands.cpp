@@ -7,6 +7,7 @@
 #include "core/vertex_store_emulator.h"
 #include "core/discard_state_repair.h"
 #include "core/tbdr_barrier_optimizer.h"
+#include "pipe/command_replay.h"
 #include "modules/vulkan_1_1/descriptor_update_template.h"
 
 namespace vkfix::runtime {
@@ -16,13 +17,15 @@ void BindingCommands::bind_pipeline(
     VkPipeline pipeline,
     PFN_vkCmdBindPipeline replay
 ) {
-    if (vkfix::MultiviewCommands::get().capture(commandBuffer, true, [&] {
+    if (vkfix::MultiviewCommands::get().capture(commandBuffer, true, [&](bool& single_layer) {
         auto variants = pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS ?
             vkfix::MultiviewPipelines::get().acquire(context_.device_for_command(context_.owner,commandBuffer), pipeline) : nullptr;
+        single_layer = variants && variants->requires_single_layer();
         return [variants = std::move(variants), pipelineBindPoint, pipeline, replay](VkCommandBuffer cmd, uint32_t view) {
             auto selected = pipeline;
             if (variants && (variants->view_mask() & (uint32_t(1) << view))) {
-                selected = variants->for_view(view); if (!selected) return VK_ERROR_FEATURE_NOT_PRESENT;
+                selected = variants->for_view(view, vkfix::pipe::replay_attachment_layers());
+                if (!selected) return VK_ERROR_FEATURE_NOT_PRESENT;
             }
             replay(cmd, pipelineBindPoint, selected); return VK_SUCCESS;
         };
@@ -78,6 +81,7 @@ void BindingCommands::set_viewport(
             replay(cmd, firstViewport, uint32_t(values.size()), values.data()); return VK_SUCCESS;
         };
     })) return;
+    VertexStoreEmulator::get().viewport(commandBuffer, firstViewport, viewportCount, pViewports);
     if (context_.viewport_module && context_.viewport_module->is_enabled()) {
         if (context_.viewport_module
                 ->on_cmd_set_viewport(commandBuffer, firstViewport, viewportCount, pViewports))
@@ -300,9 +304,10 @@ void BindingCommands::push_constants(VkCommandBuffer cmd,
 void BindingCommands::viewport_count(VkCommandBuffer cmd, uint32_t count, const VkViewport *values, const char *name) {
     const auto device = context_.device_for_command(context_.owner,cmd);
     auto fn = context_.proc<PFN_vkCmdSetViewportWithCount>(device,name);
-    auto apply = [fn, module = context_.viewport_module, adjust = context_.apply_viewport_count]
+    auto apply = [fn, name, module = context_.viewport_module, adjust = context_.apply_viewport_count]
                  (VkCommandBuffer target, uint32_t size, const VkViewport* data) {
         if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
+        VertexStoreEmulator::get().viewport(target, 0, size, data, name);
         vkfix::DiscardStateRepair::get().invalidate_viewport(target);
         if (!module || !module->is_enabled() || !adjust || !adjust(module, target, size, data, fn))
             fn(target, size, data);
@@ -324,13 +329,17 @@ void BindingCommands::scissor_count(VkCommandBuffer cmd, uint32_t count, const V
         if (count) owned.assign(values, values + count);
         return [=](VkCommandBuffer target, uint32_t) {
             if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
+            VertexStoreEmulator::get().scissor(target, 0, count, owned.data(), name);
             vkfix::DiscardStateRepair::get().invalidate_scissor(target);
             fn(target, count, owned.data());
             return VK_SUCCESS;
         };
     })) return;
     vkfix::DiscardStateRepair::get().invalidate_scissor(cmd);
-    if (fn) fn(cmd, count, values);
+    if (fn) {
+        VertexStoreEmulator::get().scissor(cmd, 0, count, values, name);
+        fn(cmd, count, values);
+    }
 }
 
 void BindingCommands::discard_enable(VkCommandBuffer cmd, VkBool32 value, const char *name) {
@@ -421,10 +430,74 @@ void BindingCommands::push_constants2(VkCommandBuffer cmd, const VkPushConstants
 
 void BindingCommands::bind_index2(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, VkIndexType type, const char* name) {
     if (vkfix::MultiviewCommands::get().unsupported(cmd)) return;
-    VertexStoreEmulator::get().bind_index(cmd,buffer,offset,type);
+    VertexStoreEmulator::get().bind_index(cmd,buffer,offset,type,size,name);
     const auto device = context_.device_for_command(context_.owner,cmd);
     auto native = context_.proc<PFN_vkCmdBindIndexBuffer2>(device,name);
     if (native) native(cmd,buffer,offset,size,type);
+}
+
+void BindingCommands::set_primitive_restart_index(VkCommandBuffer cmd, uint32_t index) {
+    const auto device = context_.device_for_command(context_.owner, cmd);
+    const auto native = context_.proc<PFN_vkCmdSetPrimitiveRestartIndexEXT>(device, "vkCmdSetPrimitiveRestartIndexEXT");
+    if (!native) return;
+    const auto record = [=](VkCommandBuffer target, uint32_t) {
+        VertexStoreEmulator::get().primitive_restart_index(target, index);
+        native(target, index);
+        return VK_SUCCESS;
+    };
+    if (vkfix::MultiviewCommands::get().capture(cmd, true, [=] { return record; })) return;
+    record(cmd, 0);
+}
+
+void BindingCommands::set_primitive_restart_enable(VkCommandBuffer cmd, VkBool32 enabled, const char* name) {
+    const auto device = context_.device_for_command(context_.owner, cmd);
+    const auto native = context_.proc<PFN_vkCmdSetPrimitiveRestartEnable>(device, name);
+    if (!native) return;
+    const auto record = [=](VkCommandBuffer target, uint32_t) {
+        VertexStoreEmulator::get().primitive_restart_enable(target, enabled, native);
+        native(target, enabled);
+        return VK_SUCCESS;
+    };
+    if (vkfix::MultiviewCommands::get().capture(cmd, true, [=] { return record; })) return;
+    record(cmd, 0);
+}
+
+void BindingCommands::set_primitive_topology(VkCommandBuffer cmd, VkPrimitiveTopology topology, const char* name) {
+    const auto device = context_.device_for_command(context_.owner, cmd);
+    const auto native = context_.proc<PFN_vkCmdSetPrimitiveTopology>(device, name);
+    if (!native) return;
+    const auto record = [=](VkCommandBuffer target, uint32_t) {
+        VertexStoreEmulator::get().primitive_topology(target, topology, native);
+        native(target, topology);
+        return VK_SUCCESS;
+    };
+    if (vkfix::MultiviewCommands::get().capture(cmd, true, [=] { return record; })) return;
+    record(cmd, 0);
+}
+
+void BindingCommands::set_vertex_input(VkCommandBuffer cmd, uint32_t binding_count,
+    const VkVertexInputBindingDescription2EXT* bindings, uint32_t attribute_count,
+    const VkVertexInputAttributeDescription2EXT* attributes) {
+    const auto device = context_.device_for_command(context_.owner, cmd);
+    const auto native = context_.proc<PFN_vkCmdSetVertexInputEXT>(device, "vkCmdSetVertexInputEXT");
+    if (!native) return;
+    const auto record = [native](VkCommandBuffer target, uint32_t bc,
+        const VkVertexInputBindingDescription2EXT* b, uint32_t ac, const VkVertexInputAttributeDescription2EXT* a) {
+        VertexStoreEmulator::get().vertex_input(target, bc, b, ac, a);
+        native(target, bc, b, ac, a);
+        return VK_SUCCESS;
+    };
+    if (vkfix::MultiviewCommands::get().capture(cmd, true, [=] {
+        std::vector<VkVertexInputBindingDescription2EXT> owned_bindings;
+        std::vector<VkVertexInputAttributeDescription2EXT> owned_attributes;
+        if (binding_count) owned_bindings.assign(bindings, bindings + binding_count);
+        if (attribute_count) owned_attributes.assign(attributes, attributes + attribute_count);
+        return [record, binding_count, attribute_count, b = std::move(owned_bindings), a = std::move(owned_attributes)](
+            VkCommandBuffer target, uint32_t) {
+            return record(target, binding_count, b.data(), attribute_count, a.data());
+        };
+    })) return;
+    record(cmd, binding_count, bindings, attribute_count, attributes);
 }
 
 void BindingCommands::set_scissor(VkCommandBuffer commandBuffer, uint32_t firstScissor, uint32_t scissorCount, const VkRect2D* pScissors) {
@@ -436,6 +509,7 @@ void BindingCommands::set_scissor(VkCommandBuffer commandBuffer, uint32_t firstS
         return [=](VkCommandBuffer target, uint32_t) {
             if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
             TBDRBarrierOptimizer::get().on_cmd_action(target);
+            VertexStoreEmulator::get().scissor(target, firstScissor, scissorCount, owned.data());
             fn(target, firstScissor, scissorCount, owned.data());
             vkfix::DiscardStateRepair::get().scissor(device, target, firstScissor, scissorCount, owned.data());
             return VK_SUCCESS;
@@ -443,6 +517,7 @@ void BindingCommands::set_scissor(VkCommandBuffer commandBuffer, uint32_t firstS
     })) return;
     TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
     if (fn) {
+        VertexStoreEmulator::get().scissor(commandBuffer, firstScissor, scissorCount, pScissors);
         fn(commandBuffer, firstScissor, scissorCount, pScissors);
         vkfix::DiscardStateRepair::get().scissor(device, commandBuffer, firstScissor, scissorCount, pScissors);
     }

@@ -12,10 +12,11 @@ public:
     MultiviewPipelineVariants(VkDevice device, std::shared_ptr<MultiviewPassResources> pass,
         uint32_t subpass, PFN_vkDestroyPipeline destroy, const VkAllocationCallbacks* allocator);
     ~MultiviewPipelineVariants();
-    VkPipeline for_view(uint32_t view) const;
+    VkPipeline for_view(uint32_t view, uint32_t attachment_layers = 0) const;
     const std::shared_ptr<MultiviewPassResources>& pass() const { return pass_; }
     uint32_t subpass() const { return subpass_; }
     uint32_t view_mask() const { return view_mask_; }
+    bool requires_single_layer() const { return single_layer_; }
     void release();
 private:
     friend class MultiviewPipelines;
@@ -26,9 +27,11 @@ private:
     PFN_vkDestroyPipeline destroy_;
     std::optional<VkAllocationCallbacks> allocator_;
     std::array<VkPipeline, 32> pipelines_{};
+    std::array<VkPipeline, 32> staged_depth_pipelines_{};
     VkPipeline representative_ = VK_NULL_HANDLE;
     uint32_t representative_view_ = 32;
     bool published_ = false;
+    bool single_layer_ = false;
 };
 
 class MultiviewPipelines {

@@ -8,10 +8,33 @@
 #include "core/singleton_device_group.h"
 #include "core/layout_compat.h"
 #include "core/vk_pnext.h"
+#include "core/vertex_store_emulator.h"
 #include <new>
 #include <stdexcept>
 
 namespace vkfix::runtime {
+namespace {
+template<class Info>
+bool create_replayed_pass(const RenderPassResourceDevice& context, const Info* info,
+                          const VkAllocationCallbacks* allocator, VkRenderPass* pass, VkResult& result) {
+    if (!context.max_spirv_version) return false;
+    const auto routes = context.shader_routes;
+    const bool aspects = (routes & vkfix::NativeInputAttachmentAspects) != 0;
+    const bool group = (routes & vkfix::NativeDeviceGroup) != 0;
+    auto& passes = vkfix::MultiviewRenderPasses::get();
+    const auto create_pass2 = context.native->depth_stencil_resolve ? context.native->CreateRenderPass2 : nullptr;
+    const auto fallback = [&](bool include_ordinary, bool vertex_store) {
+        return passes.create_fallback(context.device, info, allocator, pass, aspects, result, group,
+            include_ordinary, vertex_store, create_pass2, (routes & vkfix::NativeMultiview) != 0);
+    };
+    if ((context.legacy_layouts || !(routes & vkfix::NativeMultiview)) &&
+        fallback(context.legacy_layouts, false))
+        return true;
+    return info && VertexStoreEmulator::get().enabled(context.device) &&
+        fallback(false, true);
+}
+}
+
 VkResult RenderPassResources::create(
     const VkRenderPassCreateInfo* pCreateInfo,
     const VkAllocationCallbacks* pAllocator,
@@ -19,12 +42,8 @@ VkResult RenderPassResources::create(
 ) {
     const auto device = context_.device;
     const auto routes = context_.shader_routes;
-    if ((!(routes & vkfix::NativeMultiview) || context_.legacy_layouts) && context_.max_spirv_version) {
-        VkResult result = VK_SUCCESS;
-        if (vkfix::MultiviewRenderPasses::get().create_fallback(device, pCreateInfo, pAllocator,
-            pRenderPass, (routes & vkfix::NativeInputAttachmentAspects) != 0, result,
-            (routes & vkfix::NativeDeviceGroup) != 0,context_.legacy_layouts)) return result;
-    }
+    VkResult replay_result = VK_SUCCESS;
+    if (create_replayed_pass(context_, pCreateInfo, pAllocator, pRenderPass, replay_result)) return replay_result;
     const auto& dt = *context_.native;
     PFN_vkCreateRenderPass real_fn = dt.CreateRenderPass;
     if (!real_fn) {
@@ -126,10 +145,26 @@ VkResult RenderPassResources::create_framebuffer(
     VkFramebuffer* pFramebuffer
 ) {
     const auto device = context_.device;
-    const bool replay = context_.legacy_layouts;
-    const bool synthetic = !replay && pCreateInfo != nullptr && pFramebuffer != nullptr &&
-        (pCreateInfo->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT) != 0 &&
-        ImagelessFramebufferManager::get().is_emulated(device);
+    const bool vertex_stores = VertexStoreEmulator::get().enabled(device);
+    const auto pass = pCreateInfo && !context_.legacy_layouts && vertex_stores ?
+        vkfix::MultiviewRenderPasses::get().acquire(device, pCreateInfo->renderPass) : nullptr;
+    const bool replay = context_.legacy_layouts || (pass && pass->emulated());
+    const bool imageless = pCreateInfo && (pCreateInfo->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT);
+    bool may_bind_persistent_depth = false;
+    if (imageless && vertex_stores && context_.native->depth_stencil_resolve) {
+        const auto* attachments = vku::find_pnext<VkFramebufferAttachmentsCreateInfo>(
+            pCreateInfo->pNext, VK_STRUCTURE_TYPE_FRAMEBUFFER_ATTACHMENTS_CREATE_INFO);
+        constexpr VkImageUsageFlags transient_depth =
+            VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        if (attachments && attachments->pAttachmentImageInfos) {
+            for (uint32_t i = 0; i < attachments->attachmentImageInfoCount; ++i)
+                may_bind_persistent_depth |= (attachments->pAttachmentImageInfos[i].usage & transient_depth) == transient_depth;
+        }
+    }
+    // Imageless usage must match the actual image usage at begin. Resolve to
+    // concrete views here when an image can gain internal transfer usage.
+    const bool synthetic = !replay && imageless && pFramebuffer &&
+        (may_bind_persistent_depth || ImagelessFramebufferManager::get().is_emulated(device));
     auto create = context_.native->CreateFramebuffer ? context_.native->CreateFramebuffer : context_.proc<PFN_vkCreateFramebuffer>(device,"vkCreateFramebuffer");
     if (!synthetic && !create) return VK_ERROR_INITIALIZATION_FAILED;
     vkfix::backend::FramebufferDispatch deferred;
@@ -137,12 +172,27 @@ VkResult RenderPassResources::create_framebuffer(
         deferred = {device, create, context_.native->DestroyFramebuffer ? context_.native->DestroyFramebuffer :
             context_.proc<PFN_vkDestroyFramebuffer>(device,"vkDestroyFramebuffer")};
     }
+    std::vector<VkImageView> native_views;
+    VkFramebufferCreateInfo native_info{};
+    const auto* args = pCreateInfo;
+    if (!replay && !synthetic && vertex_stores && pCreateInfo) {
+        const auto status = vkfix::MultiviewAttachments::get().lower_single_layer_depth_views(device, *pCreateInfo, native_views);
+        if (status != VK_SUCCESS) { if (pFramebuffer) *pFramebuffer = VK_NULL_HANDLE; return status; }
+        if (!native_views.empty()) {
+            native_info = *pCreateInfo;
+            native_info.pAttachments = native_views.data();
+            args = &native_info;
+        }
+    }
     const auto status = replay ? vkfix::create_replay_framebuffer(device,pCreateInfo,pAllocator,pFramebuffer) :
         synthetic ? ImagelessFramebufferManager::get().create(deferred, pCreateInfo, pFramebuffer) :
-        create(device, pCreateInfo, pAllocator, pFramebuffer);
-    if (status == VK_SUCCESS && pCreateInfo && pFramebuffer && *pFramebuffer &&
-        (!(context_.shader_routes & vkfix::NativeMultiview) || replay)) {
-        try { vkfix::MultiviewAttachments::get().remember_framebuffer(device, *pFramebuffer, *pCreateInfo); }
+        create(device, args, pAllocator, pFramebuffer);
+    if (status == VK_SUCCESS && pCreateInfo && pFramebuffer && *pFramebuffer) {
+        try {
+            if (!(context_.shader_routes & vkfix::NativeMultiview) || replay || vertex_stores)
+                vkfix::MultiviewAttachments::get().remember_framebuffer(device, *pFramebuffer, *pCreateInfo);
+            VertexStoreEmulator::get().framebuffer(device, *pFramebuffer, pCreateInfo);
+        }
         catch (const std::bad_alloc&) {
             vkfix::MultiviewAttachments::get().forget_framebuffer(device, *pFramebuffer);
             if (synthetic) ImagelessFramebufferManager::get().destroy(device, *pFramebuffer);
@@ -162,6 +212,7 @@ void RenderPassResources::destroy_framebuffer(
 ) {
     const auto device = context_.device;
     vkfix::MultiviewAttachments::get().forget_framebuffer(device, framebuffer);
+    VertexStoreEmulator::get().framebuffer(device, framebuffer, nullptr);
     if (ImagelessFramebufferManager::get().destroy(device, framebuffer)) {
         return;
     }
@@ -175,7 +226,8 @@ void RenderPassResources::destroy_framebuffer(
 void RenderPassResources::remember(const VkRenderPassCreateInfo* info,
                                    VkRenderPass pass) {
     const auto device = context_.device;
-    vkfix::MultiviewRenderPasses::get().remember(device, pass, info);
+    vkfix::MultiviewRenderPasses::get().remember(device, pass, info,
+        VertexStoreEmulator::get().enabled(device));
     if (context_.rendering_module) context_.rendering_module->track_render_pass(device, info, pass);
 }
 
@@ -192,12 +244,8 @@ VkResult RenderPassResources::create2(
 ) {
     const auto device = context_.device;
     const auto routes = context_.shader_routes;
-    if ((!(routes & vkfix::NativeMultiview) || context_.legacy_layouts) && context_.max_spirv_version) {
-        VkResult result = VK_SUCCESS;
-        if (vkfix::MultiviewRenderPasses::get().create_fallback(device, pCreateInfo, pAllocator,
-            pRenderPass, (routes & vkfix::NativeInputAttachmentAspects) != 0, result,
-            (routes & vkfix::NativeDeviceGroup) != 0,context_.legacy_layouts)) return result;
-    }
+    VkResult replay_result = VK_SUCCESS;
+    if (create_replayed_pass(context_, pCreateInfo, pAllocator, pRenderPass, replay_result)) return replay_result;
     VkRenderPassCreateInfo2 native_info{}; std::vector<VkSubpassDependency2> native_dependencies;
     if (pCreateInfo && !(routes & vkfix::NativeDeviceGroup)) {
         try { vkfix::lower_singleton_dependencies(*pCreateInfo,native_info,native_dependencies); }
@@ -207,7 +255,8 @@ VkResult RenderPassResources::create2(
     auto tracked = [&](VkResult result) {
         if (result != VK_SUCCESS || !pRenderPass || !*pRenderPass) return result;
         try {
-            vkfix::MultiviewRenderPasses::get().remember(device, *pRenderPass, pCreateInfo);
+            vkfix::MultiviewRenderPasses::get().remember(device, *pRenderPass, pCreateInfo,
+                VertexStoreEmulator::get().enabled(device));
             if (context_.rendering_module) context_.rendering_module->track_render_pass2(device, pCreateInfo, *pRenderPass);
             return result;
         } catch (const std::bad_alloc&) { result = VK_ERROR_OUT_OF_HOST_MEMORY; }

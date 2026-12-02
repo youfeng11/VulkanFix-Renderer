@@ -8,6 +8,11 @@
 namespace vkfix {
 namespace {
 thread_local const AttachmentReplayScope::Bindings* replay_bindings = nullptr;
+constexpr VkImageAspectFlags depth_stencil_aspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+bool combined_depth_stencil(VkFormat format) {
+    return format == VK_FORMAT_D16_UNORM_S8_UINT || format == VK_FORMAT_D24_UNORM_S8_UINT ||
+        format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+}
 template<class T> T proc(VkDevice device, const char* name) {
     return reinterpret_cast<T>(get_real_proc(get_last_instance(), device, name));
 }
@@ -49,9 +54,13 @@ MultiviewViewResources::MultiviewViewResources(VkDevice device, const VkImageVie
     native_format_ = native_format == VK_FORMAT_UNDEFINED ? info.format : native_format;
     info_.pNext = nullptr;
     for (auto p = static_cast<const VkBaseInStructure*>(info.pNext); p; p = p->pNext) {
-        if (p->sType == VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO)
+        if (p->sType == VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO) {
             usage_ = reinterpret_cast<const VkImageViewUsageCreateInfo*>(p)->usage;
-        else if (p->sType == VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO) {
+            if (image_ && image_->persistent_transient_depth) {
+                *usage_ &= ~VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+                if (!*usage_) usage_.reset();
+            }
+        } else if (p->sType == VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO) {
             const auto handle = reinterpret_cast<const VkSamplerYcbcrConversionInfo*>(p)->conversion;
             if (handle && (!conversion_ || !conversion_->core_only)) core_only_ = false;
         } else core_only_ = false;
@@ -72,18 +81,16 @@ MultiviewViewResources::MultiviewViewResources(VkDevice device, const VkImageVie
 }
 MultiviewViewResources::~MultiviewViewResources() { release(); }
 VkResult MultiviewViewResources::layout_barriers(uint32_t mask, bool used_elsewhere,
-    VkImageLayout initial, VkImageLayout final, std::vector<VkImageMemoryBarrier>& result, uint32_t ordinary_layers) {
+    VkImageLayout initial, VkImageLayout final, std::vector<VkImageMemoryBarrier>& result,
+    uint32_t ordinary_layers, VkImageAspectFlags aspects) {
     if ((!mask && !ordinary_layers) || initial == final) return VK_SUCCESS;
     std::lock_guard<std::mutex> lock(mutex_);
     if (!device_ || !image_ || !core_only_) return VK_ERROR_FEATURE_NOT_PRESENT;
     auto range = info_.subresourceRange;
     // Framebuffer depth/stencil attachments transition both aspects in Core
     // 1.1, including when the view's aspectMask names just one of them.
-    switch (info_.format) {
-    case VK_FORMAT_D16_UNORM_S8_UINT: case VK_FORMAT_D24_UNORM_S8_UINT: case VK_FORMAT_D32_SFLOAT_S8_UINT:
-        range.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT; break;
-    default: break;
-    }
+    if (combined_depth_stencil(info_.format)) range.aspectMask = depth_stencil_aspects;
+    if (aspects) range.aspectMask = aspects;
     VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     // Discarding the old contents does not remove WAW hazards with earlier
     // writes or layout transitions. Include availability even for UNDEFINED.
@@ -147,24 +154,31 @@ VkImageView MultiviewViewResources::descriptor_view(VkDescriptorType type, VkIma
     if (type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT && input_view_) return input_view_;
     return original;
 }
-VkResult MultiviewViewResources::slice(uint32_t view, VkImageAspectFlags aspects, VkImageView& result) {
-    if (auto* selected = AttachmentReplayScope::lookup(this)) return selected->slice(view,aspects,result);
-    return make_view(view,aspects,result);
+VkResult MultiviewViewResources::slice(uint32_t view, VkImageAspectFlags aspects, VkImageView& result, uint32_t count) {
+    if (auto* selected = AttachmentReplayScope::lookup(this)) {
+        if (!image_->emulated_attachment)
+            return selected->whole(aspects ? aspects : info_.subresourceRange.aspectMask, result);
+        return selected->slice(view,aspects,result,count);
+    }
+    return make_view(view,aspects,result,count);
 }
 VkResult MultiviewViewResources::whole(VkImageAspectFlags aspects, VkImageView& result) {
     if (auto* selected = AttachmentReplayScope::lookup(this)) return selected->whole(aspects,result);
     return make_view({},aspects,result);
 }
-VkResult MultiviewViewResources::make_view(std::optional<uint32_t> view, VkImageAspectFlags aspects, VkImageView& result) {
+VkResult MultiviewViewResources::make_view(std::optional<uint32_t> view, VkImageAspectFlags aspects, VkImageView& result,
+                                          uint32_t count) {
     result = VK_NULL_HANDLE;
     std::lock_guard<std::mutex> lock(mutex_);
     if (!device_ || !create_ || !destroy_ || !core_only_ || (view && (*view >= 32 ||
-        *view >= info_.subresourceRange.layerCount)) ||
+        *view >= info_.subresourceRange.layerCount || count > info_.subresourceRange.layerCount - *view)) ||
         (info_.viewType != VK_IMAGE_VIEW_TYPE_2D && info_.viewType != VK_IMAGE_VIEW_TYPE_2D_ARRAY))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     if (!aspects) aspects = info_.subresourceRange.aspectMask;
-    if (aspects & ~info_.subresourceRange.aspectMask) return VK_ERROR_FEATURE_NOT_PRESENT;
-    const auto key = std::make_pair(view.value_or(UINT32_MAX), aspects);
+    if ((aspects & ~info_.subresourceRange.aspectMask) &&
+        !(aspects == depth_stencil_aspects && combined_depth_stencil(info_.format)))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    const auto key = std::make_tuple(view.value_or(UINT32_MAX), count, aspects);
     const auto found = slices_.find(key);
     if (found != slices_.end()) { result = found->second; return VK_SUCCESS; }
     VkImageViewCreateInfo ci = info_;
@@ -179,9 +193,9 @@ VkResult MultiviewViewResources::make_view(std::optional<uint32_t> view, VkImage
         if (status != VK_SUCCESS) return status;
     }
     if (view) {
-        ci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        ci.viewType = count == 1 ? VK_IMAGE_VIEW_TYPE_2D : VK_IMAGE_VIEW_TYPE_2D_ARRAY;
         ci.subresourceRange.baseArrayLayer += *view;
-        ci.subresourceRange.layerCount = 1;
+        ci.subresourceRange.layerCount = count;
     }
     ci.subresourceRange.aspectMask = aspects;
     VkImageViewUsageCreateInfo usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
@@ -238,12 +252,15 @@ void MultiviewFramebufferResources::invalidate(const std::shared_ptr<MultiviewVi
 VkResult MultiviewFramebufferResources::native_framebuffer(
     const std::shared_ptr<MultiviewPassResources>& pass, uint32_t subpass, uint32_t view,
     bool first, bool last, bool aspects, const Views& bound, VkFramebuffer& result, const std::vector<uint32_t>& manual_layouts,
-    const std::vector<uint32_t>& general_attachments, const std::vector<uint32_t>& linear_attachments) {
+    const std::vector<uint32_t>& general_attachments, const std::vector<uint32_t>& linear_attachments,
+    const std::vector<uint32_t>& staged_attachments, bool force_single_layer) {
     result = VK_NULL_HANDLE;
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!device_ || !create_ || !destroy_ || !core_only_ || !pass || !pass->emulated() || bound.size() != count_)
+    if (!device_ || !create_ || !destroy_ || !core_only_ || !pass || bound.size() != count_ ||
+        (!pass->emulated() && !pass->supports_secondary_replay()))
         return VK_ERROR_FEATURE_NOT_PRESENT;
     try {
+        const bool single_layer = force_single_layer || !staged_attachments.empty();
         const auto chunk = pass->plan()->chunk(subpass, view, first, last, manual_layouts,general_attachments,linear_attachments);
         Views sources;
         for (auto original : chunk.original_attachments) {
@@ -251,18 +268,30 @@ VkResult MultiviewFramebufferResources::native_framebuffer(
             sources.push_back(bound[original]);
         }
         for (const auto& fb : native_)
-            if (fb.pass == pass && fb.subpass == subpass && fb.view == view && fb.first == first &&
+            if (fb.pass == pass && fb.subpass == subpass && fb.view == view && fb.single_layer == single_layer &&
+                fb.staged_attachments == staged_attachments && fb.first == first &&
                 fb.last == last && fb.aspects == aspects && fb.attachments == sources && fb.manual_layouts == manual_layouts &&
                 fb.general_attachments == general_attachments && fb.linear_attachments == linear_attachments) {
                 result = fb.handle; return VK_SUCCESS;
             }
         VkRenderPass native_pass{};
-        auto status = pass->native_pass(subpass, view, first, last, aspects, native_pass, manual_layouts,general_attachments,linear_attachments);
+        auto status = pass->native_pass(subpass, view, first, last, aspects, native_pass, manual_layouts,
+            general_attachments, linear_attachments, nullptr, single_layer);
         if (status != VK_SUCCESS) return status;
         std::vector<VkImageView> handles;
-        for (const auto& source : sources) {
+        const bool paired_view = !single_layer && pass->native_view_mask(subpass, view) != 0;
+        for (uint32_t i = 0; i < sources.size(); ++i) {
+            const auto& source = sources[i];
+            // A replayed input-only subpass still owns its stencil layout
+            // transition. Its framebuffer view includes both aspects while
+            // the fragment input descriptor keeps the single sampled aspect.
+            const auto view_aspects = !chunk.stencil_attachments.empty() && chunk.stencil_attachments[i].sType &&
+                combined_depth_stencil(source->info().format) ? depth_stencil_aspects : 0u;
             VkImageView handle{};
-            status = pass->plan()->multiview ? source->slice(view, 0, handle) : source->whole(0,handle);
+            const bool staged = std::find(staged_attachments.begin(), staged_attachments.end(),
+                chunk.original_attachments[i]) != staged_attachments.end();
+            status = pass->plan()->multiview && !staged ?
+                source->slice(paired_view ? view - 1 : view, view_aspects, handle, paired_view ? 2 : 1) : source->whole(view_aspects, handle);
             if (status != VK_SUCCESS) return status;
             handles.push_back(handle);
         }
@@ -272,7 +301,8 @@ VkResult MultiviewFramebufferResources::native_framebuffer(
         VkFramebuffer native{};
         status = create_(device_, &ci, nullptr, &native);
         if (status != VK_SUCCESS) return status;
-        try { native_.push_back({pass, subpass, view, first, last, aspects, manual_layouts,general_attachments,linear_attachments, std::move(sources), native}); }
+        try { native_.push_back({pass, subpass, view, staged_attachments, first, last, aspects, single_layer,
+            manual_layouts, general_attachments, linear_attachments, std::move(sources), native}); }
         catch (...) { destroy_(device_, native, nullptr); throw; }
         result = native; return VK_SUCCESS;
     } catch (const std::bad_alloc&) { return VK_ERROR_OUT_OF_HOST_MEMORY; }
@@ -282,14 +312,45 @@ VkResult MultiviewFramebufferResources::native_framebuffer(
 
 MultiviewAttachments& MultiviewAttachments::get() { static MultiviewAttachments registry; return registry; }
 void MultiviewAttachments::remember_image(VkDevice device, VkImage image, const VkImageCreateInfo& info,
-    bool emulated_attachment, std::shared_ptr<LinearImageAliases> linear_aliases) {
+    bool emulated_attachment, std::shared_ptr<LinearImageAliases> linear_aliases, bool persistent_transient_depth) {
     auto record = std::make_shared<MultiviewImage>(MultiviewImage{image, info.imageType, info.mipLevels, info.arrayLayers, info.extent.depth});
     record->format = info.format; record->samples = info.samples; record->native_usage = info.usage;
     record->width = info.extent.width; record->height = info.extent.height;
     record->emulated_attachment = emulated_attachment;
     record->linear_aliases = std::move(linear_aliases);
+    constexpr VkImageUsageFlags transfers = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    record->depth_staging_transfer = is_multisample_depth_array(info) && (info.usage & transfers) == transfers;
+    record->persistent_transient_depth = persistent_transient_depth;
     std::lock_guard<std::mutex> lock(mutex_);
     images_[DeviceObjectKey::make(device, image)] = std::move(record);
+}
+VkResult MultiviewAttachments::lower_single_layer_depth_views(VkDevice device, const VkFramebufferCreateInfo& info,
+    std::vector<VkImageView>& views) {
+    if (info.layers != 1 || !info.pAttachments) return VK_SUCCESS;
+    const auto pass = MultiviewRenderPasses::get().acquire(device, info.renderPass);
+    if (!pass || pass->plan()->multiview || pass->plan()->subpasses.size() != 1) return VK_SUCCESS;
+    const auto& subpass = pass->plan()->subpasses.front();
+    if (!subpass.depth || !subpass.depth_resolve) return VK_SUCCESS;
+    const auto index = subpass.depth->attachment;
+    if (index >= info.attachmentCount ||
+        std::any_of(subpass.inputs.begin(), subpass.inputs.end(), [index](const auto& input) {
+            return input.attachment == index;
+        })) return VK_SUCCESS;
+    const auto source = acquire_view(device, info.pAttachments[index]);
+    if (!source || !source->image() || !source->image()->persistent_transient_depth ||
+        source->info().viewType != VK_IMAGE_VIEW_TYPE_2D_ARRAY) return VK_SUCCESS;
+    try {
+        // Mali can fault at EndRenderPass on a promoted MSAA depth array
+        // bound to a single-layer pass. Only the first view layer is used.
+        VkImageView slice{};
+        const auto status = source->slice(0, 0, slice);
+        if (status != VK_SUCCESS) return status;
+        views.assign(info.pAttachments, info.pAttachments + info.attachmentCount);
+        views[index] = slice;
+        return VK_SUCCESS;
+    } catch (const std::bad_alloc&) {
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
 }
 void MultiviewAttachments::remember_conversion(VkDevice device, VkSamplerYcbcrConversion conversion,
     const VkSamplerYcbcrConversionCreateInfo& info) {
@@ -476,14 +537,14 @@ AttachmentReplayScope::AttachmentReplayScope(const Bindings* bindings) : previou
 AttachmentReplayScope::~AttachmentReplayScope() { replay_bindings = previous_; }
 const AttachmentReplayScope::Bindings* AttachmentReplayScope::current() { return replay_bindings; }
 MultiviewViewResources* AttachmentReplayScope::lookup(const MultiviewViewResources* source) {
-    if (!replay_bindings || !source->image() || !source->image()->emulated_attachment) return nullptr;
+    if (!replay_bindings || !source->image()) return nullptr;
     const auto& view = source->info(); const auto& range = view.subresourceRange;
     for (const auto& binding : *replay_bindings) {
         const auto& match = binding.first->info(); const auto& selected = match.subresourceRange;
         if (source->image() == binding.first->image() && view.format == match.format &&
             range.baseMipLevel == selected.baseMipLevel && range.levelCount == selected.levelCount &&
             range.baseArrayLayer == selected.baseArrayLayer && range.layerCount == selected.layerCount &&
-            !(range.aspectMask & ~selected.aspectMask)) return binding.second.get();
+            !(range.aspectMask & ~binding.second->info().subresourceRange.aspectMask)) return binding.second.get();
     }
     return nullptr;
 }

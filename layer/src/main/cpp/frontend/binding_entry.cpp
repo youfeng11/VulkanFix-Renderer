@@ -68,6 +68,32 @@ VK_LAYER_EXPORT void VKAPI_CALL vkCmdBindIndexBuffer2KHR(VkCommandBuffer cmd, Vk
     LayerManager::get().dispatch_cmd_bind_index2(cmd,buffer,offset,size,type,"vkCmdBindIndexBuffer2KHR");
 }
 
+VK_LAYER_EXPORT void VKAPI_CALL vkCmdSetPrimitiveRestartIndexEXT(VkCommandBuffer cmd, uint32_t index) {
+    LayerManager::get().dispatch_cmd_set_primitive_restart_index(cmd, index);
+}
+
+VK_LAYER_EXPORT void VKAPI_CALL vkCmdSetPrimitiveRestartEnable(VkCommandBuffer cmd, VkBool32 enabled) {
+    LayerManager::get().dispatch_cmd_set_primitive_restart_enable(cmd, enabled, "vkCmdSetPrimitiveRestartEnable");
+}
+
+VK_LAYER_EXPORT void VKAPI_CALL vkCmdSetPrimitiveRestartEnableEXT(VkCommandBuffer cmd, VkBool32 enabled) {
+    LayerManager::get().dispatch_cmd_set_primitive_restart_enable(cmd, enabled, "vkCmdSetPrimitiveRestartEnableEXT");
+}
+
+VK_LAYER_EXPORT void VKAPI_CALL vkCmdSetPrimitiveTopology(VkCommandBuffer cmd, VkPrimitiveTopology topology) {
+    LayerManager::get().dispatch_cmd_set_primitive_topology(cmd, topology, "vkCmdSetPrimitiveTopology");
+}
+
+VK_LAYER_EXPORT void VKAPI_CALL vkCmdSetPrimitiveTopologyEXT(VkCommandBuffer cmd, VkPrimitiveTopology topology) {
+    LayerManager::get().dispatch_cmd_set_primitive_topology(cmd, topology, "vkCmdSetPrimitiveTopologyEXT");
+}
+
+VK_LAYER_EXPORT void VKAPI_CALL vkCmdSetVertexInputEXT(VkCommandBuffer cmd, uint32_t binding_count,
+    const VkVertexInputBindingDescription2EXT* bindings, uint32_t attribute_count,
+    const VkVertexInputAttributeDescription2EXT* attributes) {
+    LayerManager::get().dispatch_cmd_set_vertex_input(cmd, binding_count, bindings, attribute_count, attributes);
+}
+
 VK_LAYER_EXPORT void VKAPI_CALL vkCmdBindPipeline(
     VkCommandBuffer commandBuffer,
     VkPipelineBindPoint pipelineBindPoint,

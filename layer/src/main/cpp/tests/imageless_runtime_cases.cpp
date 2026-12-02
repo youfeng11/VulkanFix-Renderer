@@ -1,4 +1,5 @@
 #include "runtime/imageless_framebuffer_manager.h"
+#include "core/input_pnext_copy.h"
 #include <array>
 #include <condition_variable>
 #include <thread>
@@ -69,9 +70,9 @@ void run_imageless_runtime_regressions(void (*check)(bool,const char*)) {
         attachments.attachmentCount = 1; attachments.pAttachments = &view;
         VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         begin.pNext = &attachments; begin.renderPass = pass; begin.framebuffer = owner;
-        const auto result = manager.resolve(&begin,out);
-        if (result == ImagelessFramebufferManager::ResolveResult::Resolved) out.pNext = nullptr;
-        return result == ImagelessFramebufferManager::ResolveResult::Resolved;
+        vkfix::InputPNextCopy chain;
+        const auto result = manager.resolve(&begin, out, chain);
+        return result == ImagelessFramebufferManager::ResolveResult::Resolved && !out.pNext;
     };
     VkRenderPassBeginInfo a{}, b{}, sibling{}, cached{};
     check(resolve(owners[0],views[0],a) && resolve(owners[1],views[0],b) && a.framebuffer != b.framebuffer &&

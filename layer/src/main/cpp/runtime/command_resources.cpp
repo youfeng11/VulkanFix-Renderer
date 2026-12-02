@@ -95,7 +95,25 @@ VkResult CommandResources::begin(
     VkCommandBufferInheritanceInfo ownedInheritance{};
     vkfix::InputPNextCopy inheritanceChain;
     const auto* input = pBeginInfo;
-    if (context_.replay_attachments && pBeginInfo->pInheritanceInfo &&
+    auto& vertex_store = VertexStoreEmulator::get();
+    const bool vertex_stores = vertex_store.enabled(device);
+    const auto* inheritance = vertex_stores && vertex_store.secondary_command_buffer(commandBuffer) &&
+        (pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) ?
+        pBeginInfo->pInheritanceInfo : nullptr;
+    const VkCommandBufferInheritanceRenderingInfo* dynamic = nullptr;
+    for (auto node = inheritance ? static_cast<const VkBaseInStructure*>(inheritance->pNext) : nullptr;
+        node; node = node->pNext) {
+        if (node->sType == VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO) {
+            dynamic = reinterpret_cast<const VkCommandBufferInheritanceRenderingInfo*>(node);
+        } else if (node->sType != VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT) {
+            dynamic = nullptr;
+            break;
+        }
+    }
+    const bool dynamic_scope = dynamic && !inheritance->renderPass &&
+        !(dynamic->flags & ~VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
+    const bool dynamic_secondary = dynamic_scope && !dynamic->viewMask;
+    if ((context_.replay_attachments || dynamic_scope) && pBeginInfo->pInheritanceInfo &&
         vku::has_pnext(pBeginInfo->pInheritanceInfo->pNext, VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO)) {
         const auto result = inheritanceChain.copy(pBeginInfo->pInheritanceInfo->pNext,
             vkfix::InputChainKind::CommandInheritance);
@@ -115,22 +133,26 @@ VkResult CommandResources::begin(
     const auto* begin = has_mod_inheritance ? &modBeginInfo : input;
     VkCommandPool pool{};
     const bool emulate_copy = !(context_.shader_routes & vkfix::NativeMaintenance1);
-    if (context_.replay_attachments || emulate_copy) {
+    const bool track_replay = context_.replay_attachments || vertex_stores;
+    if (track_replay || emulate_copy) {
         const auto owner = context_.execution->command(commandBuffer);
         if (owner) pool = owner->pool;
     }
-    if (context_.replay_attachments) {
+    if (track_replay) {
         const auto status = vkfix::MultiviewCommands::get().begin(device, commandBuffer, pool, *begin,
             (context_.shader_routes & vkfix::NativeInputAttachmentAspects) != 0,
-            context_.replay);
+            context_.replay, dynamic_secondary);
         if (status != VK_SUCCESS) return status;
     }
     VkCommandBufferBeginInfo replay_begin{};
     VkCommandBufferInheritanceInfo replay_inheritance{};
-    if (context_.replay_attachments && (begin->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) && begin->pInheritanceInfo) {
-        replay_begin = *begin; replay_inheritance = *begin->pInheritanceInfo;
-        replay_inheritance.framebuffer = VK_NULL_HANDLE;
-        replay_begin.pInheritanceInfo = &replay_inheritance; begin = &replay_begin;
+    if (track_replay && (begin->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) && begin->pInheritanceInfo) {
+        const auto pass = MultiviewRenderPasses::get().acquire(device, begin->pInheritanceInfo->renderPass);
+        if (context_.replay_attachments || (pass && pass->emulated())) {
+            replay_begin = *begin; replay_inheritance = *begin->pInheritanceInfo;
+            replay_inheritance.framebuffer = VK_NULL_HANDLE;
+            replay_begin.pInheritanceInfo = &replay_inheritance; begin = &replay_begin;
+        }
     }
     VkCommandBufferBeginInfo native_begin{}; vkfix::InputPNextCopy group_chain;
     if (!(context_.shader_routes & vkfix::NativeDeviceGroup)) {
@@ -262,6 +284,7 @@ VkResult CommandResources::reset_pool(VkCommandPool pool, VkCommandPoolResetFlag
     return result;
 }
 VkResult CommandResources::end(VkCommandBuffer command) {
+    TBDRBarrierOptimizer::get().on_cmd_action(command);
     auto native = context_.native->EndCommandBuffer;
     if (!native) native = context_.proc<PFN_vkEndCommandBuffer>(context_.device,"vkEndCommandBuffer");
     if (!native) return VK_ERROR_INITIALIZATION_FAILED;
@@ -271,4 +294,3 @@ VkResult CommandResources::end(VkCommandBuffer command) {
     return recorded != VK_SUCCESS ? recorded : VertexStoreEmulator::get().recording_error(command);
 }
 }
-    TBDRBarrierOptimizer::get().on_cmd_action(command);

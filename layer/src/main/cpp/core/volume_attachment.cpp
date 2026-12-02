@@ -113,14 +113,16 @@ VkResult VolumeAttachment::allocate(PFN_vkGetImageMemoryRequirements2 requiremen
         !create_view_ || !destroy_view_ || !barrier_) return VK_ERROR_INITIALIZATION_FAILED;
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     info.imageType = VK_IMAGE_TYPE_2D; info.format = plan_.format; info.extent = {plan_.extent.width,plan_.extent.height,1};
-    info.arrayLayers = plan_.layers; info.mipLevels = 1; info.samples = VK_SAMPLE_COUNT_1_BIT; info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.arrayLayers = plan_.layers; info.mipLevels = 1; info.samples = plan_.volume.samples; info.tiling = VK_IMAGE_TILING_OPTIMAL;
     const bool color = (plan_.aspects & VK_IMAGE_ASPECT_COLOR_BIT) != 0;
-    info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+    info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+        (plan_.volume.type == VK_IMAGE_TYPE_3D ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT :
+            plan_.volume.native_usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) |
         (color ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
     VkImage candidate{}; auto status = create(device_,&info,nullptr,&candidate);
     if (status != VK_SUCCESS) return status;
     if (!candidate) return VK_ERROR_INITIALIZATION_FAILED;
-    image_ = {candidate,VK_IMAGE_TYPE_2D,1,plan_.layers,1,plan_.format,VK_SAMPLE_COUNT_1_BIT,info.usage,plan_.extent.width,plan_.extent.height};
+    image_ = {candidate,VK_IMAGE_TYPE_2D,1,plan_.layers,1,plan_.format,info.samples,info.usage,plan_.extent.width,plan_.extent.height};
     VkMemoryDedicatedRequirements dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
     VkMemoryRequirements2 needed{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,&dedicated};
     if (requirements2) {

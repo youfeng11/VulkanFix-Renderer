@@ -3,6 +3,7 @@
 #include "core/vertex_store_emulator.h"
 #include "vertex_store_fixture.h"
 #include <cstring>
+#include <future>
 #include <spirv-tools/libspirv.hpp>
 #include <thread>
 
@@ -33,6 +34,17 @@ uint64_t serial = 0x610000;
 VkPipelineCache compute_cache{}, graphics_cache{};
 unsigned compute_calls = 0, graphics_calls = 0;
 bool compute_locked = false, graphics_locked = false;
+bool compute_releases_recording = false, graphics_releases_recording = false;
+std::vector<std::thread> recording_probes;
+bool can_record_during_compile(VkDevice device) {
+    std::promise<void> finished;
+    auto done = finished.get_future();
+    recording_probes.emplace_back([device, finished = std::move(finished)]() mutable {
+        VertexStoreEmulator::get().memory_stats(device);
+        finished.set_value();
+    });
+    return done.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+}
 void check_lock(VkDevice device, bool& held) {
     auto state = PipelineCacheManager::get().get_state(device);
     held = false;
@@ -60,6 +72,7 @@ VkResult VKAPI_CALL compute(VkDevice device, VkPipelineCache cache, uint32_t cou
     ++compute_calls;
     compute_cache = cache;
     check_lock(device, compute_locked);
+    compute_releases_recording = can_record_during_compile(device);
     for (uint32_t i = 0; i < count; ++i) out[i] = (VkPipeline)++serial;
     return VK_SUCCESS;
 }
@@ -68,6 +81,7 @@ VkResult VKAPI_CALL graphics(VkDevice device, VkPipelineCache cache, uint32_t co
     ++graphics_calls;
     graphics_cache = cache;
     check_lock(device, graphics_locked);
+    graphics_releases_recording = can_record_during_compile(device);
     for (uint32_t i = 0; i < count; ++i) out[i] = (VkPipeline)++serial;
     return VK_SUCCESS;
 }
@@ -109,7 +123,7 @@ void run_vertex_pipeline_cache_regressions(void (*check)(bool, const char*)) {
         rendering.renderArea.extent = {1, 1};
         rendering.colorAttachmentCount = 1;
         rendering.pColorAttachments = &color;
-        const auto* forwarded = emulator.begin_rendering(command, &rendering);
+        const auto* forwarded = emulator.begin_rendering(command, &rendering, false);
         check(forwarded == &rendering && forwarded->pColorAttachments->storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE,
               "a secondary command buffer keeps its discard store operation without a vertex replay snapshot");
         emulator.end_rendering(command);
@@ -159,6 +173,8 @@ void run_vertex_pipeline_cache_regressions(void (*check)(bool, const char*)) {
           "vertex emulation compiles compute and replay through real manager dispatch");
     check(compute_cache == disk && graphics_cache == disk && compute_locked && graphics_locked,
           "both emulation pipelines use the persistent cache under compilation guards");
+    check(compute_releases_recording && graphics_releases_recording,
+          "native pipeline compilation leaves vertex-store command state available to other threads");
     check(state->pending_pipelines_count.load() == 2,
           "both emulation compilations notify cache persistence exactly once");
     manager.dispatch_destroy_pipeline(device, pipeline, nullptr);
@@ -167,6 +183,9 @@ void run_vertex_pipeline_cache_regressions(void (*check)(bool, const char*)) {
               state->pending_pipelines_count.load() == 2,
           "emulation preserves application cache ownership without duplicate persistent-cache notifications");
     manager.dispatch_destroy_pipeline(device, pipeline, nullptr);
+    for (auto& probe : recording_probes)
+        probe.join();
+    recording_probes.clear();
     emulator.destroy_device(device);
     manager.remove_device_dispatch_table(device);
     PipelineCacheManagerTest::remove(device);

@@ -1,5 +1,13 @@
 #include "core/layer_manager.h"
 extern "C" {
+VK_LAYER_EXPORT void VKAPI_CALL vkGetDeviceImageMemoryRequirements(VkDevice device,
+    const VkDeviceImageMemoryRequirements* info, VkMemoryRequirements2* output) {
+    LayerManager::get().dispatch_get_device_image_memory_requirements(device, info, output);
+}
+VK_LAYER_EXPORT void VKAPI_CALL vkGetDeviceImageMemoryRequirementsKHR(VkDevice device,
+    const VkDeviceImageMemoryRequirements* info, VkMemoryRequirements2* output) {
+    LayerManager::get().dispatch_get_device_image_memory_requirements(device, info, output);
+}
 VK_LAYER_EXPORT VkResult VKAPI_CALL vkCreateBuffer(VkDevice device, const VkBufferCreateInfo* info, const VkAllocationCallbacks* allocator, VkBuffer* buffer) {
     return LayerManager::get().dispatch_create_buffer(device,info,allocator,buffer);
 }

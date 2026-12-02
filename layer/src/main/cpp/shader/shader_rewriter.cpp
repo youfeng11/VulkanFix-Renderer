@@ -18,7 +18,7 @@ namespace {
 constexpr uint32_t kSpirvMagic = 0x07230203u;
 constexpr size_t kSpirvHeaderWords = 5;
 constexpr size_t kMaxCachedModules = 4096;
-constexpr uint32_t kDiskCacheVersion = 9u;
+constexpr uint32_t kDiskCacheVersion = 12u;
 
 // Optional capabilities that older drivers frequently reject. They are only
 // dropped when a version downgrade is already happening, and the validator
@@ -149,6 +149,29 @@ bool is_debug_opcode(uint16_t opcode) {
             return true;
         default:
             return false;
+    }
+}
+
+uint32_t integer_image_mask_word(uint16_t opcode) {
+    switch (opcode) {
+        case spv::OpImageWrite:
+            return 4;
+        case spv::OpImageFetch:
+        case spv::OpImageRead:
+        case spv::OpImageSampleImplicitLod:
+        case spv::OpImageSampleExplicitLod:
+        case spv::OpImageSampleProjImplicitLod:
+        case spv::OpImageSampleProjExplicitLod:
+        case spv::OpImageSparseFetch:
+        case spv::OpImageSparseRead:
+        case spv::OpImageSparseSampleImplicitLod:
+        case spv::OpImageSparseSampleExplicitLod:
+            return 5;
+        case spv::OpImageGather:
+        case spv::OpImageSparseGather:
+            return 6;
+        default:
+            return 0;
     }
 }
 
@@ -564,20 +587,24 @@ bool ShaderRewriter::rewrite(std::vector<uint32_t>& code, uint32_t targetVersion
                 (storage->second == spv::StorageClassFunction || storage->second == spv::StorageClassPrivate);
         }
 
-        if (opcode == static_cast<uint16_t>(spv::OpImageFetch) && word_count >= 6) {
-            const uint32_t image_operands = input[offset + 5];
-            if ((image_operands & static_cast<uint32_t>(spv::ImageOperandsSignExtendMask)) != 0) {
-                const uint32_t new_mask = image_operands & ~static_cast<uint32_t>(spv::ImageOperandsSignExtendMask);
-                std::vector<uint32_t> fetch;
-                fetch.push_back(0);
-                for (size_t i = 1; i < 5; ++i) fetch.push_back(input[offset + i]);
+        const uint32_t image_mask_word = target < 0x00010400u ? integer_image_mask_word(opcode) : 0;
+        if (image_mask_word && word_count > image_mask_word) {
+            // The texel components have the image's sampled type. Older SPIR-V
+            // derives signedness from that type.
+            constexpr uint32_t extension_mask =
+                uint32_t(spv::ImageOperandsSignExtendMask) | uint32_t(spv::ImageOperandsZeroExtendMask);
+            const auto mask_offset = offset + image_mask_word;
+            const uint32_t image_operands = input[mask_offset];
+            if (image_operands & extension_mask) {
+                const uint32_t new_mask = image_operands & ~extension_mask;
+                const size_t at = output.size();
+                output.insert(output.end(), input.begin() + offset, input.begin() + mask_offset);
                 if (new_mask != 0) {
-                    fetch.push_back(new_mask);
-                    for (size_t i = 6; i < word_count; ++i) fetch.push_back(input[offset + i]);
+                    output.push_back(new_mask);
+                    output.insert(output.end(), input.begin() + mask_offset + 1,
+                                  input.begin() + offset + word_count);
                 }
-                fetch[0] = (static_cast<uint32_t>(fetch.size()) << 16) |
-                           static_cast<uint32_t>(spv::OpImageFetch);
-                output.insert(output.end(), fetch.begin(), fetch.end());
+                output[at] = (static_cast<uint32_t>(output.size() - at) << 16) | opcode;
                 ++replaced_instructions;
                 offset += word_count;
                 continue;
@@ -721,8 +748,7 @@ bool ShaderRewriter::rewrite(std::vector<uint32_t>& code, uint32_t targetVersion
     }
 
     if (replaced_instructions > 0) {
-        LOG_OPT_DEBUG("ShaderRewriter: replaced %zu SPIR-V 1.6 termination instruction(s) with OpKill",
-                      replaced_instructions);
+        LOG_OPT_DEBUG("ShaderRewriter: rewrote %zu SPIR-V instruction(s)", replaced_instructions);
     }
 
     if (output.size() > 3 && next_id + 1 > output[3]) {

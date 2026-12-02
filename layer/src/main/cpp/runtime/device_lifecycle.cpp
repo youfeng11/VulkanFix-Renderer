@@ -55,6 +55,12 @@ VkResult DeviceLifecycle::create(
         if (pDevice) *pDevice = VK_NULL_HANDLE;
         return feature_status;
     }
+    const auto* dynamicRendering = vku::find_pnext<VkPhysicalDeviceDynamicRenderingFeatures>(
+        pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES);
+    const auto* features13 = vku::find_pnext<VkPhysicalDeviceVulkan13Features>(
+        pCreateInfo->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
+    const bool requestedDynamicRendering = (dynamicRendering && dynamicRendering->dynamicRendering) ||
+        (features13 && features13->dynamicRendering);
 
     VkDeviceCreateInfo modCreateInfo = *pCreateInfo;
     VkPhysicalDeviceFeatures modFeatures{};
@@ -150,9 +156,10 @@ VkResult DeviceLifecycle::create(
     const bool enableRenderPass2Route = context_.renderpass2_module && context_.renderpass2_module->is_enabled() &&
         nativeContext && nativeContext->public_api >= VK_API_VERSION_1_2 &&
         environment.device_api < VK_API_VERSION_1_2;
+    const bool enableDynamicDepthResolve = requestedDynamicRendering && environment.device_api < VK_API_VERSION_1_2;
     // Core 1.1 callers need promoted command extensions even when they did not
     // spell out any KHR names in VkDeviceCreateInfo.
-    if (!enabledExtensions.empty() || enableCore11Routes || enableRenderPass2Route) {
+    if (!enabledExtensions.empty() || enableCore11Routes || enableRenderPass2Route || enableDynamicDepthResolve) {
         res = gatherExtensions(nullptr);
         // Device layers are superseded; enabled layers belong to the instance.
         // Never read the legacy VkDeviceCreateInfo layer-name fields.
@@ -166,15 +173,17 @@ VkResult DeviceLifecycle::create(
         auto routes = vkfix::vulkan11_device_extensions(nativeContext->public_api, environment);
         enabledExtensions.insert(enabledExtensions.end(), routes.begin(), routes.end());
     }
-    if (res == VK_SUCCESS && enableRenderPass2Route &&
-        environment.available.count(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME)) {
+    const auto enableOptionalRoute = [&](bool requested, const char* extension) {
+        if (res != VK_SUCCESS || !requested || !environment.available.count(extension)) return;
         auto candidate = enabledExtensions;
-        candidate.push_back(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
+        candidate.push_back(extension);
         // An unavailable optional prerequisite must leave the emulation route
         // usable instead of making otherwise valid device creation fail.
         if (vkfix::close_extension_dependencies(candidate, environment).result == VK_SUCCESS)
-            enabledExtensions.push_back(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
-    }
+            enabledExtensions.push_back(extension);
+    };
+    enableOptionalRoute(enableRenderPass2Route, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
+    enableOptionalRoute(enableDynamicDepthResolve, VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
     auto dependencyPlan = res == VK_SUCCESS
                               ? vkfix::close_extension_dependencies(enabledExtensions, environment)
                               : vkfix::ExtensionDependencyPlan{};

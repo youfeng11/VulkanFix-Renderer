@@ -86,6 +86,58 @@ int main() {
     check(ShaderRewriter::get().rewrite(plain, 0x10000) && legacy.Validate(plain),
           "ordinary storage-buffer compute shader validates against Vulkan 1.0");
     spvtools::SpirvTools later(SPV_ENV_VULKAN_1_2);
+    std::vector<uint32_t> integer_sampling;
+    const char* integer_sampling_text = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %texture %storage %out
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %texture DescriptorSet 0
+OpDecorate %texture Binding 0
+OpDecorate %storage DescriptorSet 0
+OpDecorate %storage Binding 1
+OpDecorate %out Location 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%int = OpTypeInt 32 1
+%float = OpTypeFloat 32
+%pixel = OpTypeVector %uint 4
+%ivec2 = OpTypeVector %int 2
+%vec2 = OpTypeVector %float 2
+%image = OpTypeImage %uint 2D 0 0 0 1 Unknown
+%sampled = OpTypeSampledImage %image
+%ptr_sampled = OpTypePointer UniformConstant %sampled
+%storage_image = OpTypeImage %uint 2D 0 0 0 2 Rgba32ui
+%ptr_storage = OpTypePointer UniformConstant %storage_image
+%ptr_out = OpTypePointer Output %pixel
+%texture = OpVariable %ptr_sampled UniformConstant
+%storage = OpVariable %ptr_storage UniformConstant
+%out = OpVariable %ptr_out Output
+%i0 = OpConstant %int 0
+%f0 = OpConstant %float 0
+%pixel_coord = OpConstantComposite %ivec2 %i0 %i0
+%sample_coord = OpConstantComposite %vec2 %f0 %f0
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%s = OpLoad %sampled %texture
+%image_value = OpImage %image %s
+%fetch = OpImageFetch %pixel %image_value %pixel_coord Lod|ZeroExtend %i0
+%explicit = OpImageSampleExplicitLod %pixel %s %sample_coord Lod|ZeroExtend %f0
+%implicit = OpImageSampleImplicitLod %pixel %s %sample_coord ZeroExtend
+%gather = OpImageGather %pixel %s %sample_coord %i0 ZeroExtend
+%sum = OpIAdd %pixel %fetch %explicit
+%other = OpIAdd %pixel %implicit %gather
+%result = OpIAdd %pixel %sum %other
+%image_out = OpLoad %storage_image %storage
+OpImageWrite %image_out %pixel_coord %result ZeroExtend
+OpStore %out %result
+OpReturn
+OpFunctionEnd
+)";
+    check(later.Assemble(integer_sampling_text, &integer_sampling) && later.Validate(integer_sampling) &&
+              ShaderRewriter::get().rewrite(integer_sampling, 0x10300) && modern.Validate(integer_sampling),
+          "Vulkan 1.1 downgrade preserves unsigned sampling and image stores");
     std::vector<uint32_t> local_readonly;
     const char* local_readonly_text = R"(
 OpCapability Shader

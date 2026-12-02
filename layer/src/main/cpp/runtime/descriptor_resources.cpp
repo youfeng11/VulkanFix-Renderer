@@ -80,7 +80,11 @@ VkResult DescriptorResources::create_set_layout(
     std::vector<VkDescriptorSetLayoutBinding> compute_bindings;
     if (VertexStoreEmulator::get().enabled(device) && modInfo.bindingCount) {
         compute_bindings.assign(modInfo.pBindings, modInfo.pBindings + modInfo.bindingCount);
-        for (auto& binding : compute_bindings) if (binding.stageFlags & VK_SHADER_STAGE_VERTEX_BIT) binding.stageFlags |= VK_SHADER_STAGE_COMPUTE_BIT;
+        for (auto& binding : compute_bindings)
+            if (binding.stageFlags & (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_GEOMETRY_BIT |
+                                      VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
+                                      VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT))
+                binding.stageFlags |= VK_SHADER_STAGE_COMPUTE_BIT;
         modInfo.pBindings = compute_bindings.data();
     }
 
@@ -89,15 +93,15 @@ VkResult DescriptorResources::create_set_layout(
     }
 
     VkResult res = real_fn(device, &modInfo, pAllocator, pSetLayout);
-    if (res == VK_SUCCESS && pSetLayout && *pSetLayout &&
-        (!(context_.shader_routes & vkfix::NativeMultiview) || context_.replay_layouts)) {
+    if (res == VK_SUCCESS && pSetLayout && *pSetLayout && track()) {
         try { vkfix::MultiviewDescriptors::get().remember_layout(device, *pSetLayout, modInfo); }
         catch (const std::bad_alloc&) {
             destroy_set_layout( *pSetLayout, pAllocator);
             *pSetLayout = VK_NULL_HANDLE; return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
     }
-    if (res == VK_SUCCESS) VertexStoreEmulator::get().set_layout(device, *pSetLayout, &modInfo);
+    if (res == VK_SUCCESS)
+        VertexStoreEmulator::get().set_layout(device, *pSetLayout, &modInfo, pCreateInfo);
 
     if (context_.push_module && context_.push_module->is_enabled()) {
         context_.push_module->on_post_create_descriptor_set_layout(device, pCreateInfo, modInfo, res,
@@ -150,7 +154,7 @@ VkResult DescriptorResources::create_pipeline_layout(
     if (res != VK_SUCCESS) return res; // Failure output handles are undefined.
     if (!pPipelineLayout || !*pPipelineLayout) return VK_ERROR_INITIALIZATION_FAILED;
     try {
-        if (pCreateInfo && !internal_multiview && context_.replay_layouts) {
+        if (pCreateInfo && !internal_multiview && (context_.replay_layouts || context_.replay_vertex_stores)) {
             const auto status = vkfix::MultiviewPipelineLayouts::get().remember(device, *pPipelineLayout, *pCreateInfo,
                 context_.create_private_layout, context_.destroy_private_layout);
             if (status != VK_SUCCESS) {
@@ -210,7 +214,7 @@ VkResult DescriptorResources::create_template(
     if (!pCreateInfo || !pDescriptorUpdateTemplate) return VK_ERROR_INITIALIZATION_FAILED;
     *pDescriptorUpdateTemplate = VK_NULL_HANDLE;
     auto complete = [&](VkResult result) {
-        if (result == VK_SUCCESS && (!(context_.shader_routes & vkfix::NativeMultiview) || context_.replay_layouts)) {
+        if (result == VK_SUCCESS && track()) {
             try { vkfix::MultiviewDescriptors::get().remember_template(device, *pDescriptorUpdateTemplate, *pCreateInfo); }
             catch (const std::bad_alloc&) {
                 destroy_template( *pDescriptorUpdateTemplate, pAllocator);

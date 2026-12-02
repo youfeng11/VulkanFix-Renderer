@@ -57,6 +57,7 @@
 #include "modules/vulkan_1_2/renderpass2.h"
 #include "modules/vulkan_1_3/dynamic_rendering.h"
 #include "modules/vulkan_1_3/synchronization2.h"
+#include "modules/vulkan_1_4/push_descriptor.h"
 #include "shader/uniform_member_pruning.h"
 #include "driver_trust.h"
 #include "shader/sampler_alias_dedup.h"
@@ -102,6 +103,13 @@ static VKAPI_ATTR void VKAPI_CALL multiview_begin_native(VkCommandBuffer cmd, co
     LayerManager::get().dispatch_cmd_begin_render_pass(cmd, info, contents);
 }
 static VKAPI_ATTR void VKAPI_CALL multiview_end_native(VkCommandBuffer cmd) { LayerManager::get().dispatch_cmd_end_render_pass(cmd); }
+static VKAPI_ATTR void VKAPI_CALL multiview_begin2_native(VkCommandBuffer cmd, const VkRenderPassBeginInfo* info,
+                                                        const VkSubpassBeginInfo* subpass) {
+    LayerManager::get().dispatch_cmd_begin_render_pass2(cmd, info, subpass);
+}
+static VKAPI_ATTR void VKAPI_CALL multiview_end2_native(VkCommandBuffer cmd, const VkSubpassEndInfo* subpass) {
+    LayerManager::get().dispatch_cmd_end_render_pass2(cmd, subpass);
+}
 static VKAPI_ATTR void VKAPI_CALL multiview_resolve_native(VkCommandBuffer cmd, VkImage source, VkImageLayout source_layout,
     VkImage target, VkImageLayout target_layout, uint32_t count, const VkImageResolve* regions) {
     auto& manager = LayerManager::get();
@@ -257,6 +265,11 @@ void LayerManager::refresh_single_device_state_locked() {
 void LayerManager::update_device_bypass_flags(VkDevice device) {
     if (device == VK_NULL_HANDLE) return;
 
+    // Select this after all device modules have been notified. Compute replay
+    // needs ordinary descriptor sets representing the recorded push writes.
+    if (m_push_desc_mod && m_push_desc_mod->is_enabled() && VertexStoreEmulator::get().enabled(device))
+        static_cast<PushDescriptorModule*>(m_push_desc_mod)->use_snapshots_for_replay(device);
+
     DeviceBypassFlags flags{};
 
     flags.bypass_draw = (m_divisor_mod == nullptr || !m_divisor_mod->is_enabled() || m_divisor_mod->is_device_native(device));
@@ -352,6 +365,7 @@ bool LayerManager::should_intercept_device_proc(VkDevice device, const char* pNa
         if (!strncmp(pName,"vkCmd",5)) return true;
         for (const char* name : {"vkQueueSubmit","vkQueueSubmit2","vkQueueSubmit2KHR",
             "vkCreateImage","vkDestroyImage","vkCreateImageView","vkDestroyImageView",
+            "vkGetDeviceImageMemoryRequirements","vkGetDeviceImageMemoryRequirementsKHR",
             "vkCreateFramebuffer","vkDestroyFramebuffer","vkCreateRenderPass","vkDestroyRenderPass",
             "vkBindImageMemory","vkBindImageMemory2","vkBindImageMemory2KHR","vkAllocateMemory",
             "vkGetImageMemoryRequirements","vkGetImageMemoryRequirements2","vkGetImageMemoryRequirements2KHR",
@@ -390,6 +404,8 @@ bool LayerManager::should_intercept_device_proc(VkDevice device, const char* pNa
             !strncmp(pName, "vkCmdEndQuery", 13) ||
             !strcmp(pName, "vkCmdBeginTransformFeedbackEXT") ||
             !strcmp(pName, "vkCmdEndTransformFeedbackEXT") ||
+            !strcmp(pName, "vkCmdBeginTransformFeedback2EXT") ||
+            !strcmp(pName, "vkCmdEndTransformFeedback2EXT") ||
             !strcmp(pName, "vkCmdBeginConditionalRenderingEXT") ||
             !strcmp(pName, "vkCmdEndConditionalRenderingEXT") ||
             !strcmp(pName, "vkCreateRenderPass2") || !strcmp(pName, "vkCreateRenderPass2KHR") ||
@@ -406,12 +422,16 @@ bool LayerManager::should_intercept_device_proc(VkDevice device, const char* pNa
         return true;
     // These were direct driver calls before vertex emulation introduced state tracking.
     for (const char* name : {"vkCreateBuffer", "vkDestroyBuffer", "vkDestroyShaderModule",
-                            "vkResetCommandPool",
+                            "vkResetCommandPool", "vkCreateQueryPool", "vkDestroyQueryPool",
                             "vkEndCommandBuffer", "vkCmdBindDescriptorSets", "vkCmdBindIndexBuffer",
                             "vkCmdPushConstants", "vkCmdBeginQuery", "vkCmdEndQuery",
                             "vkCmdBindDescriptorSets2", "vkCmdBindDescriptorSets2KHR",
                             "vkCmdPushConstants2", "vkCmdPushConstants2KHR",
                             "vkCmdBindIndexBuffer2", "vkCmdBindIndexBuffer2KHR",
+                            "vkCmdSetPrimitiveRestartIndexEXT",
+                            "vkCmdSetPrimitiveRestartEnable", "vkCmdSetPrimitiveRestartEnableEXT",
+                            "vkCmdSetPrimitiveTopology", "vkCmdSetPrimitiveTopologyEXT",
+                            "vkCmdSetVertexInputEXT",
                             "vkCmdBeginConditionalRenderingEXT", "vkCmdEndConditionalRenderingEXT",
                             "vkCmdDrawMultiEXT", "vkCmdDrawMultiIndexedEXT", "vkCreateShadersEXT"}) {
         if (strcmp(pName, name) == 0) return false;
@@ -799,6 +819,7 @@ vkfix::runtime::DescriptorResourceDevice LayerManager::descriptor_resource_devic
     const auto attachments = image_command_policy(device);
     context.replay_layouts = attachments.replay_attachments;
     context.translate_image_layouts = attachments.legacy_layouts;
+    context.replay_vertex_stores = VertexStoreEmulator::get().enabled(device);
     context.push_module = m_push_desc_mod; context.dispatch_module = m_dispatch_base_mod; context.template_module = m_desc_template_mod; context.maintenance_module = m_maintenance_mod;
     context.create_private_layout = multiview_layout_create; context.destroy_private_layout = multiview_layout_destroy;
     return context;
@@ -862,6 +883,24 @@ static VKAPI_ATTR void VKAPI_CALL replay_draw_indirect(VkCommandBuffer command, 
 }
 static VKAPI_ATTR void VKAPI_CALL replay_draw_indexed_indirect(VkCommandBuffer command, VkBuffer buffer, VkDeviceSize offset, uint32_t count, uint32_t stride) {
     LayerManager::get().dispatch_cmd_draw_indexed_indirect(command,buffer,offset,count,stride);
+}
+static VKAPI_ATTR void VKAPI_CALL replay_draw_indirect_byte_count(VkCommandBuffer cmd, uint32_t instances,
+    uint32_t first_instance, VkBuffer counter, VkDeviceSize offset, uint32_t counter_offset, uint32_t stride) {
+    LayerManager::get().dispatch_cmd_draw_indirect_byte_count(cmd, instances, first_instance, counter,
+                                                             offset, counter_offset, stride);
+}
+static VKAPI_ATTR void VKAPI_CALL replay_draw_indirect_byte_count_address(VkCommandBuffer cmd, uint32_t instances,
+    uint32_t first_instance, const VkBindTransformFeedbackBuffer2InfoEXT* counter, uint32_t counter_offset, uint32_t stride) {
+    LayerManager::get().dispatch_cmd_draw_indirect_byte_count_address(cmd, instances, first_instance, counter,
+                                                                     counter_offset, stride);
+}
+static VKAPI_ATTR void VKAPI_CALL replay_draw_indirect_count(VkCommandBuffer command, VkBuffer buffer, VkDeviceSize offset,
+    VkBuffer counter, VkDeviceSize counter_offset, uint32_t count, uint32_t stride) {
+    LayerManager::get().dispatch_cmd_draw_indirect_count(command,buffer,offset,counter,counter_offset,count,stride);
+}
+static VKAPI_ATTR void VKAPI_CALL replay_draw_indexed_indirect_count(VkCommandBuffer command, VkBuffer buffer, VkDeviceSize offset,
+    VkBuffer counter, VkDeviceSize counter_offset, uint32_t count, uint32_t stride) {
+    LayerManager::get().dispatch_cmd_draw_indexed_indirect_count(command,buffer,offset,counter,counter_offset,count,stride);
 }
 vkfix::runtime::DrawCommandsContext LayerManager::draw_commands_context() {
     static_assert(kBypassDraw == vkfix::runtime::DirectDrawBypass && kBypassMultiDraw == vkfix::runtime::MultiDrawBypass);
@@ -986,7 +1025,7 @@ vkfix::runtime::CommandResourceDevice LayerManager::command_resource_device(VkDe
     context.replay_attachments = image_command_policy(device).replay_attachments;
     context.replay = {multiview_begin_native,multiview_end_native,multiview_barrier_native,
         should_repair_msaa_array_resolve(device) && context.native->CmdResolveImage ? multiview_resolve_native : nullptr,
-        context.physical,attachment_requirements};
+        context.physical,attachment_requirements,multiview_begin2_native,multiview_end2_native,context.native->CmdCopyImage};
     return context;
 }
 VkResult LayerManager::dispatch_allocate_command_buffers(VkDevice device, const VkCommandBufferAllocateInfo* info, VkCommandBuffer* buffers) {
@@ -1065,7 +1104,8 @@ vkfix::runtime::SwapchainDevice LayerManager::swapchain_device(VkDevice device) 
     context.observers = &m_modules; context.observers_mutex = &m_modules_mutex;
     context.track_images = [](void* owner, VkDevice target) {
         const auto state = static_cast<LayerManager*>(owner)->m_shader_devices.get(target);
-        return !(state.native_routes & vkfix::NativeMultiview) || vkfix::policy::image_command_policy(state.max_spirv_version,state.native_routes,state.software_multiview).replay_attachments;
+        return !(state.native_routes & vkfix::NativeMultiview) || VertexStoreEmulator::get().enabled(target) ||
+            vkfix::policy::image_command_policy(state.max_spirv_version,state.native_routes,state.software_multiview).replay_attachments;
     };
     context.preferred_images = preferred_present_images;
     return context;
@@ -1131,7 +1171,8 @@ vkfix::runtime::QueryResourceDevice LayerManager::query_resource_device(VkDevice
 vkfix::runtime::ImageResourceDevice LayerManager::image_resource_device(VkDevice device) {
     vkfix::runtime::ImageResourceDevice context;
     static_cast<vkfix::runtime::DeviceContext&>(context) = resource_device(device);
-    context.replay_attachments = image_command_policy(device).replay_attachments;
+    context.vertex_stores = VertexStoreEmulator::get().enabled(device);
+    context.replay_attachments = image_command_policy(device).replay_attachments || context.vertex_stores;
     context.software_multiview = uses_software_multiview(device);
     context.repair_msaa_resolve = should_repair_msaa_array_resolve(device);
     context.attachment_requirements = attachment_requirements;
@@ -1147,6 +1188,10 @@ vkfix::runtime::MemoryResourceDevice LayerManager::memory_resource_device(VkDevi
 VkResult LayerManager::dispatch_create_image(VkDevice device, const VkImageCreateInfo* info,
     const VkAllocationCallbacks* allocator, VkImage* image) {
     return vkfix::runtime::ImageResources(image_resource_device(device)).create_image(info,allocator,image);
+}
+void LayerManager::dispatch_get_device_image_memory_requirements(VkDevice device,
+    const VkDeviceImageMemoryRequirements* info, VkMemoryRequirements2* output) {
+    vkfix::runtime::ImageResources(image_resource_device(device)).device_requirements(info, output);
 }
 void LayerManager::dispatch_destroy_image(VkDevice device, VkImage image, const VkAllocationCallbacks* allocator) {
     vkfix::runtime::ImageResources(image_resource_device(device)).destroy_image(image,allocator);
@@ -1373,12 +1418,26 @@ void LayerManager::dispatch_cmd_end_render_pass2(VkCommandBuffer command, const 
     vkfix::runtime::RenderingCommands(rendering_commands_context()).end_pass2(command,info);
 }
 
+void LayerManager::dispatch_cmd_draw_indirect_byte_count(VkCommandBuffer cmd, uint32_t instances, uint32_t first_instance,
+                                                        VkBuffer counter, VkDeviceSize offset, uint32_t counter_offset, uint32_t stride) {
+    vkfix::runtime::DrawCommands(draw_commands_context()).draw_indirect_byte_count(cmd, instances, first_instance,
+        counter, offset, counter_offset, stride, replay_draw_indirect_byte_count);
+}
+
+void LayerManager::dispatch_cmd_draw_indirect_byte_count_address(VkCommandBuffer cmd, uint32_t instances,
+    uint32_t first_instance, const VkBindTransformFeedbackBuffer2InfoEXT* counter, uint32_t counter_offset, uint32_t stride) {
+    vkfix::runtime::DrawCommands(draw_commands_context()).draw_indirect_byte_count_address(cmd, instances, first_instance,
+        counter, counter_offset, stride, replay_draw_indirect_byte_count_address);
+}
+
 void LayerManager::dispatch_cmd_draw_indirect_count(VkCommandBuffer command, VkBuffer buffer, VkDeviceSize offset, VkBuffer counter, VkDeviceSize counter_offset, uint32_t count, uint32_t stride) {
-    vkfix::runtime::DrawCommands(draw_commands_context()).draw_indirect_count(command,buffer,offset,counter,counter_offset,count,stride);
+    vkfix::runtime::DrawCommands(draw_commands_context()).draw_indirect_count(command,buffer,offset,counter,counter_offset,count,stride,
+        replay_draw_indirect_count);
 }
 
 void LayerManager::dispatch_cmd_draw_indexed_indirect_count(VkCommandBuffer command, VkBuffer buffer, VkDeviceSize offset, VkBuffer counter, VkDeviceSize counter_offset, uint32_t count, uint32_t stride) {
-    vkfix::runtime::DrawCommands(draw_commands_context()).draw_indexed_indirect_count(command,buffer,offset,counter,counter_offset,count,stride);
+    vkfix::runtime::DrawCommands(draw_commands_context()).draw_indexed_indirect_count(command,buffer,offset,counter,counter_offset,count,stride,
+        replay_draw_indexed_indirect_count);
 }
 
 VkDeviceAddress LayerManager::dispatch_get_buffer_device_address(VkDevice device, const VkBufferDeviceAddressInfo* info) {
@@ -1617,6 +1676,25 @@ void LayerManager::dispatch_cmd_push_constants2(VkCommandBuffer cmd, const VkPus
 
 void LayerManager::dispatch_cmd_bind_index2(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, VkIndexType type, const char* name) {
     vkfix::runtime::BindingCommands(binding_commands_context()).bind_index2(cmd,buffer,offset,size,type,name);
+}
+
+void LayerManager::dispatch_cmd_set_primitive_restart_index(VkCommandBuffer cmd, uint32_t index) {
+    vkfix::runtime::BindingCommands(binding_commands_context()).set_primitive_restart_index(cmd, index);
+}
+
+void LayerManager::dispatch_cmd_set_primitive_restart_enable(VkCommandBuffer cmd, VkBool32 enabled, const char* name) {
+    vkfix::runtime::BindingCommands(binding_commands_context()).set_primitive_restart_enable(cmd, enabled, name);
+}
+
+void LayerManager::dispatch_cmd_set_primitive_topology(VkCommandBuffer cmd, VkPrimitiveTopology topology, const char* name) {
+    vkfix::runtime::BindingCommands(binding_commands_context()).set_primitive_topology(cmd, topology, name);
+}
+
+void LayerManager::dispatch_cmd_set_vertex_input(VkCommandBuffer cmd, uint32_t binding_count,
+    const VkVertexInputBindingDescription2EXT* bindings, uint32_t attribute_count,
+    const VkVertexInputAttributeDescription2EXT* attributes) {
+    vkfix::runtime::BindingCommands(binding_commands_context()).set_vertex_input(
+        cmd, binding_count, bindings, attribute_count, attributes);
 }
 
 void LayerManager::dispatch_cmd_set_scissor(VkCommandBuffer command, uint32_t first, uint32_t count, const VkRect2D* values) {
@@ -1875,12 +1953,32 @@ void LayerManager::dispatch_query_end_indexed(VkCommandBuffer cmd, VkQueryPool p
     vkfix::runtime::QueryCommands(query_commands_context()).end_indexed(cmd,pool,query,index);
 }
 
+void LayerManager::dispatch_query_bind_feedback(VkCommandBuffer cmd, uint32_t first, uint32_t count,
+                                                 const VkBuffer* buffers, const VkDeviceSize* offsets, const VkDeviceSize* sizes) {
+    vkfix::runtime::QueryCommands(query_commands_context()).bind_feedback(cmd,first,count,buffers,offsets,sizes);
+}
+
 void LayerManager::dispatch_query_begin_feedback(VkCommandBuffer cmd, uint32_t first, uint32_t count, const VkBuffer* buffers, const VkDeviceSize* offsets) {
     vkfix::runtime::QueryCommands(query_commands_context()).begin_feedback(cmd,first,count,buffers,offsets);
 }
 
 void LayerManager::dispatch_query_end_feedback(VkCommandBuffer cmd, uint32_t first, uint32_t count, const VkBuffer* buffers, const VkDeviceSize* offsets) {
     vkfix::runtime::QueryCommands(query_commands_context()).end_feedback(cmd,first,count,buffers,offsets);
+}
+
+void LayerManager::dispatch_query_bind_feedback_address(VkCommandBuffer cmd, uint32_t first, uint32_t count,
+                                                        const VkBindTransformFeedbackBuffer2InfoEXT* infos) {
+    vkfix::runtime::QueryCommands(query_commands_context()).bind_feedback_address(cmd, first, count, infos);
+}
+
+void LayerManager::dispatch_query_begin_feedback_address(VkCommandBuffer cmd, uint32_t first, uint32_t count,
+                                                         const VkBindTransformFeedbackBuffer2InfoEXT* infos) {
+    vkfix::runtime::QueryCommands(query_commands_context()).begin_feedback_address(cmd, first, count, infos);
+}
+
+void LayerManager::dispatch_query_end_feedback_address(VkCommandBuffer cmd, uint32_t first, uint32_t count,
+                                                       const VkBindTransformFeedbackBuffer2InfoEXT* infos) {
+    vkfix::runtime::QueryCommands(query_commands_context()).end_feedback_address(cmd, first, count, infos);
 }
 
 void LayerManager::dispatch_query_begin_conditional(VkCommandBuffer cmd, const VkConditionalRenderingBeginInfoEXT* info) {

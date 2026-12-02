@@ -2,9 +2,18 @@
 #include "multiview_render_pass.h"
 #include "linear_image_aliases.h"
 #include <atomic>
+#include <tuple>
 
 namespace vkfix {
 class VolumeAttachment;
+inline bool is_multisample_depth_array(const VkImageCreateInfo& info) {
+    return info.imageType == VK_IMAGE_TYPE_2D && info.arrayLayers > 1 &&
+        info.samples != VK_SAMPLE_COUNT_1_BIT && info.tiling == VK_IMAGE_TILING_OPTIMAL &&
+        (info.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
+        !info.pNext &&
+        !(info.flags & (VK_IMAGE_CREATE_PROTECTED_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                       VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT));
+}
 struct MultiviewImage {
     VkImage handle{};
     VkImageType type = VK_IMAGE_TYPE_2D;
@@ -15,6 +24,8 @@ struct MultiviewImage {
     uint32_t width = 1, height = 1;
     bool emulated_attachment = false;
     std::shared_ptr<LinearImageAliases> linear_aliases;
+    bool depth_staging_transfer = false;
+    bool persistent_transient_depth = false;
 };
 struct MultiviewConversion {
     VkSamplerYcbcrConversionCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO};
@@ -30,7 +41,7 @@ public:
         std::shared_ptr<VolumeAttachment> placeholder = {}, bool native_view_usage = true, VkImage native_image = VK_NULL_HANDLE,
         VkFormat native_format = VK_FORMAT_UNDEFINED);
     ~MultiviewViewResources();
-    VkResult slice(uint32_t view, VkImageAspectFlags aspects, VkImageView& result);
+    VkResult slice(uint32_t view, VkImageAspectFlags aspects, VkImageView& result, uint32_t count = 1);
     VkResult whole(VkImageAspectFlags aspects, VkImageView& result);
     const std::shared_ptr<MultiviewImage>& image() const { return image_; }
     const VkImageViewCreateInfo& info() const { return info_; }
@@ -57,10 +68,11 @@ public:
     // particular attachment is never referenced by those views. For 3D images
     // the Core 1.1 range is the entire mip, not the sliced depth layers.
     VkResult layout_barriers(uint32_t unused_views, bool used_elsewhere,
-        VkImageLayout initial, VkImageLayout final, std::vector<VkImageMemoryBarrier>& result, uint32_t ordinary_layers = 0);
+        VkImageLayout initial, VkImageLayout final, std::vector<VkImageMemoryBarrier>& result,
+        uint32_t ordinary_layers = 0, VkImageAspectFlags aspects = 0);
     void release();
 private:
-    VkResult make_view(std::optional<uint32_t>, VkImageAspectFlags, VkImageView&);
+    VkResult make_view(std::optional<uint32_t>, VkImageAspectFlags, VkImageView&, uint32_t count = 1);
     std::mutex mutex_;
     VkDevice device_;
     VkImageViewCreateInfo info_;
@@ -75,7 +87,7 @@ private:
     VkImageView sampled_view_{}, input_view_{};
     PFN_vkCreateImageView create_{};
     PFN_vkDestroyImageView destroy_{};
-    std::map<std::pair<uint32_t, VkImageAspectFlags>, VkImageView> slices_;
+    std::map<std::tuple<uint32_t, uint32_t, VkImageAspectFlags>, VkImageView> slices_;
     std::atomic<uint32_t> slice_count_{0};
 };
 
@@ -93,14 +105,16 @@ public:
     VkResult native_framebuffer(const std::shared_ptr<MultiviewPassResources>& active_pass,
         uint32_t subpass, uint32_t view, bool first, bool last, bool native_aspects,
         const Views& bound, VkFramebuffer& result, const std::vector<uint32_t>& manual_layouts = {},
-        const std::vector<uint32_t>& general_attachments = {}, const std::vector<uint32_t>& linear_attachments = {});
+        const std::vector<uint32_t>& general_attachments = {}, const std::vector<uint32_t>& linear_attachments = {},
+        const std::vector<uint32_t>& staged_attachments = {}, bool force_single_layer = false);
     void invalidate(const std::shared_ptr<MultiviewViewResources>& view);
     void release();
 private:
     struct Native {
         std::shared_ptr<MultiviewPassResources> pass;
         uint32_t subpass, view;
-        bool first, last, aspects;
+        std::vector<uint32_t> staged_attachments;
+        bool first, last, aspects, single_layer;
         std::vector<uint32_t> manual_layouts;
         std::vector<uint32_t> general_attachments;
         std::vector<uint32_t> linear_attachments;
@@ -122,11 +136,12 @@ public:
     static MultiviewAttachments& get();
     // Call only for devices without an enabled native multiview route.
     void remember_image(VkDevice, VkImage, const VkImageCreateInfo&, bool emulated_attachment = false,
-                        std::shared_ptr<LinearImageAliases> linear_aliases = {});
+                        std::shared_ptr<LinearImageAliases> linear_aliases = {}, bool persistent_transient_depth = false);
     void remember_conversion(VkDevice, VkSamplerYcbcrConversion, const VkSamplerYcbcrConversionCreateInfo&);
     VkResult remember_view(VkDevice, VkImageView, const VkImageViewCreateInfo&, std::shared_ptr<VolumeAttachment> placeholder = {},
                        bool native_view_usage = true, VkImage native_image = VK_NULL_HANDLE, VkFormat native_format = VK_FORMAT_UNDEFINED);
     void remember_framebuffer(VkDevice, VkFramebuffer, const VkFramebufferCreateInfo&);
+    VkResult lower_single_layer_depth_views(VkDevice, const VkFramebufferCreateInfo&, std::vector<VkImageView>&);
     void remember_swapchain(VkDevice, VkSwapchainKHR, const VkSwapchainCreateInfoKHR&);
     void remember_swapchain_images(VkDevice, VkSwapchainKHR, uint32_t, const VkImage*);
     std::shared_ptr<MultiviewViewResources> acquire_view(VkDevice, VkImageView);
