@@ -236,7 +236,6 @@ struct BoundSet {
     VkDescriptorSet set{};
     std::shared_ptr<Layout> layout;
     std::vector<uint32_t> offsets;
-    uint32_t index = 0;
 };
 struct Push {
     std::shared_ptr<Layout> layout;
@@ -287,7 +286,7 @@ struct CommandBindings {
     VkBool32 restart_enabled = VK_FALSE;
     PFN_vkCmdSetPrimitiveTopology set_topology{};
     VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
-    std::map<uint32_t, BoundSet> graphics_sets, compute_sets;
+    std::vector<BoundSet> graphics_sets, compute_sets;
     VkShaderStageFlags push_restore_stages = VK_SHADER_STAGE_COMPUTE_BIT;
     std::vector<Push> replay_pushes;
     std::vector<uint8_t> vertex_push, geometry_push, control_push, evaluation_push;
@@ -2688,12 +2687,21 @@ void VertexStoreEmulator::bind_sets(VkCommandBuffer cmd, VkPipelineBindPoint poi
     const auto& binding_layout = l->second;
     if (first >= binding_layout->sets.size() || count > binding_layout->sets.size() - first)
         return;
-    auto current = bound.lower_bound(first);
+    const size_t end = size_t(first) + count;
+    if (bound.size() < end)
+        bound.resize(end);
+    const auto disturb = [&](BoundSet& slot) {
+        slot.set = VK_NULL_HANDLE;
+        slot.layout = binding_layout;
+        slot.offsets.clear();
+    };
     // Vulkan assigns the disturbing layout even to slots that no longer
-    // contain a valid set. Keep it for compatibility checks on later binds.
-    for (auto it = bound.begin(); it != current; ++it) {
-        if (!compatible_for_set(*it->second.layout, *binding_layout, it->first))
-            it->second = {VK_NULL_HANDLE, binding_layout, {}, it->first};
+    // contain a valid set. An unbound slot still has no layout.
+    for (uint32_t index = 0; index < first; ++index) {
+        auto& slot = bound[index];
+        if (slot.layout && slot.layout != binding_layout &&
+            !compatible_for_set(*slot.layout, *binding_layout, index))
+            disturb(slot);
     }
     uint32_t next = 0;
     bool disturb_higher = false;
@@ -2704,21 +2712,23 @@ void VertexStoreEmulator::bind_sets(VkCommandBuffer cmd, VkPipelineBindPoint poi
             impl->fail(*c, "invalid dynamic descriptor offsets");
             return;
         }
-        BoundSet b{sets[i], binding_layout, {}, index};
-        if (n)
-            b.offsets.assign(offsets + next, offsets + next + n);
-        next += n;
-        if (current == bound.end() || current->first != index) {
-            bound.emplace_hint(current, index, std::move(b));
-        } else {
-            disturb_higher |= !compatible_for_set(*current->second.layout, *binding_layout, index);
-            current->second = std::move(b);
-            ++current;
+        auto& slot = bound[index];
+        if (slot.layout != binding_layout) {
+            if (slot.layout && !compatible_for_set(*slot.layout, *binding_layout, index))
+                disturb_higher = true;
+            slot.layout = binding_layout;
         }
+        slot.set = sets[i];
+        if (n)
+            slot.offsets.assign(offsets + next, offsets + next + n);
+        else
+            slot.offsets.clear();
+        next += n;
     }
     if (disturb_higher)
-        for (; current != bound.end(); ++current)
-            current->second = {VK_NULL_HANDLE, binding_layout, {}, current->first};
+        for (size_t index = end; index < bound.size(); ++index)
+            if (bound[index].layout)
+                disturb(bound[index]);
 }
 void VertexStoreEmulator::push(VkCommandBuffer cmd, VkPipelineLayout layout,
                                VkShaderStageFlags stages, uint32_t offset, uint32_t size,
@@ -3471,11 +3481,11 @@ void finish_compute(VkCommandBuffer cmd, const Command& c, bool indirect, bool e
                 (indexed_replay ? VK_ACCESS_INDEX_READ_BIT : 0u));
     if (c.compute)
         REAL(CmdBindPipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c.compute);
-    for (const auto& item : c.compute_sets) {
-        const auto& b = item.second;
+    for (uint32_t index = 0; index < c.compute_sets.size(); ++index) {
+        const auto& b = c.compute_sets[index];
         if (b.set && b.layout->clone)
             REAL(CmdBindDescriptorSets)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, b.layout->clone,
-                b.index, 1, &b.set, uint32_t(b.offsets.size()), b.offsets.data());
+                index, 1, &b.set, uint32_t(b.offsets.size()), b.offsets.data());
     }
     for (const auto& push : c.replay_pushes)
         if (push.layout->clone)
@@ -3493,11 +3503,11 @@ void note_feedback_draw(Command& c, VkBuffer arguments = VK_NULL_HANDLE, VkDevic
 
 void restore_graphics_sets(VkCommandBuffer cmd, const Command& c) {
     const auto device = c.device;
-    for (const auto& item : c.graphics_sets) {
-        const auto& b = item.second;
+    for (uint32_t index = 0; index < c.graphics_sets.size(); ++index) {
+        const auto& b = c.graphics_sets[index];
         if (b.set && b.layout->clone)
             REAL(CmdBindDescriptorSets)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, b.layout->clone,
-                b.index, 1, &b.set, uint32_t(b.offsets.size()), b.offsets.data());
+                index, 1, &b.set, uint32_t(b.offsets.size()), b.offsets.data());
     }
 }
 
@@ -3834,9 +3844,9 @@ const char* record_tess_geometry(VkCommandBuffer cmd, Command& c, Device& d, con
     if (!c.legacy && c.rendering.info.viewMask)
         return "tessellated geometry capture requires a single native view";
     for (auto index : p.resource_sets) {
-        const auto bound = c.graphics_sets.find(index);
-        if (index >= p.original->sets.size() || bound == c.graphics_sets.end() || !bound->second.set ||
-            !compatible_for_set(*bound->second.layout, *p.original, index))
+        if (index >= p.original->sets.size() || index >= c.graphics_sets.size() ||
+            !c.graphics_sets[index].set ||
+            !compatible_for_set(*c.graphics_sets[index].layout, *p.original, index))
             return "missing or incompatible graphics descriptors for tessellated geometry";
     }
 
@@ -4747,9 +4757,8 @@ bool VertexStoreEmulator::record_draw(VkCommandBuffer cmd, uint32_t count, uint3
     for (auto i : p.resource_sets) {
         if (i >= p.original->sets.size())
             return fail("shader descriptor set exceeds layout");
-        auto b = c->graphics_sets.find(i);
-        if (b == c->graphics_sets.end() || !b->second.set ||
-            !compatible_for_set(*b->second.layout, *p.original, i))
+        if (i >= c->graphics_sets.size() || !c->graphics_sets[i].set ||
+            !compatible_for_set(*c->graphics_sets[i].layout, *p.original, i))
             return fail("missing or incompatible graphics descriptors");
     }
     std::array<uint32_t, vkfix::kVertexStoreHeaderWords> header{};
