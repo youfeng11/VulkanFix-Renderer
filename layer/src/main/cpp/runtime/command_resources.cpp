@@ -78,7 +78,7 @@ VkResult CommandResources::begin(
     VertexStoreEmulator::get().clear_commands(commandBuffer);
     vkfix::DiscardStateRepair::get().forget_command(commandBuffer);
 
-    TBDRBarrierOptimizer::get().on_cmd_begin(commandBuffer);
+    TBDRBarrierOptimizer::get().on_cmd_begin(commandBuffer, context_.device);
 
     const auto device = context_.device;
     const auto& dt = *context_.native;
@@ -271,3 +271,4 @@ VkResult CommandResources::end(VkCommandBuffer command) {
     return recorded != VK_SUCCESS ? recorded : VertexStoreEmulator::get().recording_error(command);
 }
 }
+    TBDRBarrierOptimizer::get().on_cmd_action(command);

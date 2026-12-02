@@ -4,6 +4,17 @@
 #include <cstdlib>
 #include <thread>
 static unsigned failures = 0, checks = 0;
+static unsigned transfer_closes = 0;
+static bool transfer_close_valid = true;
+static VKAPI_ATTR void VKAPI_CALL close_transfer(VkCommandBuffer, VkPipelineStageFlags src,
+    VkPipelineStageFlags dst, VkDependencyFlags flags, uint32_t memory_count, const VkMemoryBarrier* memory,
+    uint32_t buffer_count, const VkBufferMemoryBarrier*, uint32_t image_count, const VkImageMemoryBarrier*) {
+    ++transfer_closes;
+    constexpr VkAccessFlags access = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    transfer_close_valid = transfer_close_valid && src == VK_PIPELINE_STAGE_TRANSFER_BIT &&
+        dst == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT && !flags && memory_count == 1 && memory &&
+        memory->srcAccessMask == access && memory->dstAccessMask == access && !buffer_count && !image_count;
+}
 static void check(bool good, const char *name) {
     ++checks;
     printf("%s: %s\n", good ? "PASS" : "FAIL", name);
@@ -251,7 +262,48 @@ int main() {
     check(send() && !send(),
           "an action sees a first barrier retained by another thread after a cached miss");
     opt.on_cmd_free(cmd);
+    const auto batching_device = (VkDevice)(uintptr_t)0x200;
+    opt.enable_transfer_batching(batching_device);
+    const auto global_dependency = [&] {
+        VkPipelineStageFlags src = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, dst = src;
+        VkDependencyFlags flags = 0;
+        uint32_t count = 1, buffers = 0, images = 0;
+        const VkBufferMemoryBarrier* buffer_data = nullptr;
+        const VkImageMemoryBarrier* image_data = nullptr;
+        VkMemoryBarrier full{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        full.srcAccessMask = full.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        const VkMemoryBarrier* memory_data = &full;
+        VkMemoryBarrier scratch{};
+        TBDRBarrierOptimizer::ScratchStorage1 scratch1;
+        if (!opt.optimize_pipeline_barrier1(cmd, src, dst, flags, count, memory_data,
+                                            buffers, buffer_data, images, image_data, scratch1)) return false;
+        opt.transfer_barrier(cmd, close_transfer, src, dst, flags, count, memory_data, buffers, images, scratch);
+        return src == VK_PIPELINE_STAGE_TRANSFER_BIT && dst == VK_PIPELINE_STAGE_TRANSFER_BIT;
+    };
+    opt.on_cmd_begin(cmd, batching_device);
+    check(!global_dependency(), "the first full dependency covers work before the transfer run");
+    opt.on_cmd_transfer(cmd);
+    check(global_dependency(), "a later full dependency orders transfers immediately");
+    opt.on_cmd_transfer(cmd);
+    check(global_dependency() && transfer_closes == 0, "successive transfer barriers share pending device visibility");
+    opt.on_cmd_action(cmd);
+    check(transfer_closes == 1 && transfer_close_valid, "the first following action sees one full transfer dependency");
+    opt.on_cmd_begin(cmd, batching_device);
+    global_dependency();
+    opt.on_cmd_transfer(cmd);
+    global_dependency();
+    opt.on_cmd_reset(cmd);
+    opt.on_cmd_action(cmd);
+    check(transfer_closes == 1, "reset discards the pending dependency from the old recording");
+    opt.on_cmd_begin(cmd, batching_device);
+    global_dependency();
+    opt.on_cmd_transfer(cmd);
+    global_dependency();
     opt.on_untracked_command("vkCmdSetEvent");
+    opt.on_cmd_action(cmd);
+    check(transfer_closes == 2 && transfer_close_valid, "disabling dedup does not lose already recorded visibility");
+    opt.on_cmd_free(cmd);
+    opt.forget_transfer_device(batching_device);
     opt.set_enabled(true);
     check(!opt.is_enabled() && send() && send(),
           "native commands outside action tracking permanently bypass barrier dedup");

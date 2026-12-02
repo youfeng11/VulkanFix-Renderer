@@ -143,6 +143,15 @@ void SynchronizationCommands::barrier(
 
     if (dt.CmdPipelineBarrier) {
         dt.CmdPipelineBarrier(
+        VkMemoryBarrier transfer_scope{};
+        auto& optimizer = TBDRBarrierOptimizer::get();
+        if (volume_layouts) {
+            if (optimizer.tracks_transfers(device)) optimizer.on_cmd_action(commandBuffer);
+        } else {
+            optimizer.transfer_barrier(commandBuffer, dt.CmdPipelineBarrier,
+                srcStageMask, dstStageMask, dependencyFlags, memoryBarrierCount, pMemoryBarriers,
+                bufferMemoryBarrierCount, imageMemoryBarrierCount, transfer_scope);
+        }
             commandBuffer,
             srcStageMask,
             dstStageMask,
@@ -212,6 +221,8 @@ void SynchronizationCommands::barrier2(
     const auto& dt = *context_.backend_for_device(context_.owner,device);
     if (dt.CmdPipelineBarrier2) {
         dt.CmdPipelineBarrier2(commandBuffer, info);
+        auto& optimizer = TBDRBarrierOptimizer::get();
+        if (optimizer.tracks_transfers(device)) optimizer.on_cmd_action(commandBuffer);
     }
 }
 
@@ -328,6 +339,7 @@ void SynchronizationCommands::device_mask(
 ) {
     const auto device = context_.device_for_command(context_.owner,commandBuffer);
     // A singleton mask of one is implicit in native Vulkan1.0. Function
+    TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
     // pointer presence alone does not mean its core/KHR route was enabled.
     if (!(context_.policy_for_device(context_.owner,device).native_routes & vkfix::NativeDeviceGroup)) return;
     if (vkfix::MultiviewCommands::get().capture(commandBuffer, true, [=] {

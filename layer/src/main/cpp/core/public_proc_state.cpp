@@ -1,4 +1,5 @@
 #include "public_proc_state.h"
+#include "extension_dependencies.h"
 #include <algorithm>
 #include <cstring>
 #include <map>
@@ -117,5 +118,37 @@ bool public_instance_proc_allowed(VkInstance instance, const ProcMetadata& comma
         found->second.available_device_extensions = std::move(available);
         return enabled(*found->second.available_device_extensions, command.device_extensions);
     } catch (const std::bad_alloc&) { return false; }
+}
+const char* untracked_recording_route(VkDevice device, bool (*tracked)(const char*),
+                                     PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcAddr gdpa) {
+    if (!device || !tracked || !gipa || !gdpa) return "missing dispatch";
+    try {
+        Device registration{};
+        Extensions instance_extensions;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            const auto found = devices.find(device);
+            if (found == devices.end()) return "missing device registration";
+            const auto instance = instances.find(found->second.instance);
+            if (instance == instances.end()) return "missing instance registration";
+            registration = found->second;
+            instance_extensions = instance->second.enabled;
+        }
+        for (const auto* extensions : {&registration.extensions, &instance_extensions}) {
+            for (const auto& extension : *extensions) {
+                if (!registry_knows_extension(extension.c_str())) return "unknown enabled extension";
+            }
+        }
+        for (const auto& command : commands) {
+            if (std::strncmp(command.name, "vkCmd", 5) || tracked(command.name)) continue;
+            if ((command.core || enabled(registration.extensions, command.device_extensions) ||
+                 enabled(instance_extensions, command.instance_extensions)) &&
+                (gdpa(device, command.name) || gipa(registration.instance, command.name)))
+                return command.name;
+        }
+        return nullptr;
+    } catch (const std::bad_alloc&) {
+        return "could not inspect command routes";
+    }
 }
 } // namespace vkfix

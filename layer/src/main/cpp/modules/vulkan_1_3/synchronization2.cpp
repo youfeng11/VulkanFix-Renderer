@@ -7,6 +7,7 @@
 #include "timeline_scheduler.h"
 #include "volume_attachment.h"
 #include "multiview_commands.h"
+#include "tbdr_barrier_optimizer.h"
 #include "vk_pnext.h"
 #include <string.h>
 #include <strings.h>
@@ -533,13 +534,25 @@ bool Synchronization2Module::on_cmd_pipeline_barrier2(
                 pDependencyInfo->imageMemoryBarrierCount,v1ImgBarriers);
             return true;
         }
+        const VkMemoryBarrier* driver_memory = v1MemBarriers;
+        VkMemoryBarrier transfer_scope{};
+        auto& optimizer = TBDRBarrierOptimizer::get();
+        if (pDependencyInfo->pNext || (pDependencyInfo->memoryBarrierCount &&
+                pDependencyInfo->pMemoryBarriers->pNext)) {
+            optimizer.on_cmd_action(commandBuffer);
+        } else {
+            optimizer.transfer_barrier(commandBuffer, dt.CmdPipelineBarrier,
+                combinedSrc, combinedDst, pDependencyInfo->dependencyFlags, pDependencyInfo->memoryBarrierCount,
+                driver_memory, pDependencyInfo->bufferMemoryBarrierCount, pDependencyInfo->imageMemoryBarrierCount,
+                transfer_scope);
+        }
         dt.CmdPipelineBarrier(
             commandBuffer,
             combinedSrc,
             combinedDst,
             pDependencyInfo->dependencyFlags,
             pDependencyInfo->memoryBarrierCount,
-            v1MemBarriers,
+            driver_memory,
             pDependencyInfo->bufferMemoryBarrierCount,
             v1BufBarriers,
             pDependencyInfo->imageMemoryBarrierCount,

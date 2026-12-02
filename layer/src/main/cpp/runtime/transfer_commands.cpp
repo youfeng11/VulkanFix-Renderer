@@ -17,7 +17,7 @@ void TransferCommands::copy_buffer(
     uint32_t regionCount,
     const VkBufferCopy* pRegions
 ) {
-    TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
+    TBDRBarrierOptimizer::get().on_cmd_transfer(commandBuffer);
     const auto backend = context_.backend_for_command(context_.owner,commandBuffer);
     const auto device = backend.device;
     const auto& dt = *backend.native;
@@ -120,7 +120,7 @@ void TransferCommands::clear_color(
     uint32_t rangeCount,
     const VkImageSubresourceRange* pRanges
 ) {
-    TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
+    TBDRBarrierOptimizer::get().on_cmd_transfer(commandBuffer);
     const auto backend = context_.backend_for_command(context_.owner,commandBuffer);
     const auto device = backend.device;
     const auto& dt = *backend.native;
@@ -139,7 +139,7 @@ void TransferCommands::clear_depth_stencil(
     uint32_t rangeCount,
     const VkImageSubresourceRange* pRanges
 ) {
-    TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
+    TBDRBarrierOptimizer::get().on_cmd_transfer(commandBuffer);
     const auto backend = context_.backend_for_command(context_.owner,commandBuffer);
     const auto device = backend.device;
     const auto& dt = *backend.native;
@@ -166,7 +166,7 @@ void TransferCommands::buffer_to_image(
     uint32_t regionCount,
     const VkBufferImageCopy* pRegions
 ) {
-    TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
+    TBDRBarrierOptimizer::get().on_cmd_transfer(commandBuffer);
     const auto backend = context_.backend_for_command(context_.owner,commandBuffer);
     const auto device = backend.device;
     const auto& dt = *backend.native;
@@ -184,7 +184,7 @@ void TransferCommands::image_to_buffer(
     uint32_t regionCount,
     const VkBufferImageCopy* pRegions
 ) {
-    TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
+    TBDRBarrierOptimizer::get().on_cmd_transfer(commandBuffer);
     const auto backend = context_.backend_for_command(context_.owner,commandBuffer);
     const auto device = backend.device;
     const auto& dt = *backend.native;
@@ -201,7 +201,7 @@ void TransferCommands::fill_buffer(
     VkDeviceSize size,
     uint32_t data
 ) {
-    TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
+    TBDRBarrierOptimizer::get().on_cmd_transfer(commandBuffer);
     const auto backend = context_.backend_for_command(context_.owner,commandBuffer);
     const auto device = backend.device;
     PFN_vkCmdFillBuffer real_fn = backend.native->CmdFillBuffer ? backend.native->CmdFillBuffer : context_.proc<PFN_vkCmdFillBuffer>(device,"vkCmdFillBuffer");
@@ -217,7 +217,7 @@ void TransferCommands::update_buffer(
     VkDeviceSize dataSize,
     const void* pData
 ) {
-    TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
+    TBDRBarrierOptimizer::get().on_cmd_transfer(commandBuffer);
     const auto backend = context_.backend_for_command(context_.owner,commandBuffer);
     const auto device = backend.device;
     PFN_vkCmdUpdateBuffer real_fn = backend.native->CmdUpdateBuffer ? backend.native->CmdUpdateBuffer : context_.proc<PFN_vkCmdUpdateBuffer>(device,"vkCmdUpdateBuffer");

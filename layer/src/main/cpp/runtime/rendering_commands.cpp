@@ -13,9 +13,8 @@ void RenderingCommands::begin(
     VkCommandBuffer commandBuffer,
     const VkRenderingInfo* pRenderingInfo
 ) {
-    pRenderingInfo = VertexStoreEmulator::get().begin_rendering(commandBuffer, pRenderingInfo);
-
     TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
+    pRenderingInfo = VertexStoreEmulator::get().begin_rendering(commandBuffer, pRenderingInfo);
 
     if (context_.rendering_module && context_.rendering_module->is_enabled()) {
         if (context_.rendering_module->on_cmd_begin_rendering(commandBuffer, pRenderingInfo)) {
@@ -55,10 +54,9 @@ void RenderingCommands::begin_pass(
     const VkRenderPassBeginInfo* pRenderPassBegin,
     VkSubpassContents contents
 ) {
+    TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
     if (vkfix::MultiviewCommands::get().begin_pass(commandBuffer, pRenderPassBegin, contents)) return;
     VertexStoreEmulator::get().legacy_rendering(commandBuffer, true);
-
-    TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
     VkDevice device = context_.device_for_command(context_.owner,commandBuffer);
     const auto& dt = *context_.backend_for_device(context_.owner,device);
 
@@ -120,14 +118,13 @@ void RenderingCommands::begin_pass2(
     const VkRenderPassBeginInfo* pRenderPassBegin,
     const VkSubpassBeginInfo* pSubpassBeginInfo
 ) {
+    TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
     if (vkfix::MultiviewCommands::get().begin_pass(commandBuffer, pRenderPassBegin,
         pSubpassBeginInfo ? pSubpassBeginInfo->contents : VK_SUBPASS_CONTENTS_INLINE)) {
         if (pSubpassBeginInfo && pSubpassBeginInfo->pNext) vkfix::MultiviewCommands::get().unsupported(commandBuffer);
         return;
     }
     VertexStoreEmulator::get().legacy_rendering(commandBuffer, true);
-
-    TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
 
     VkRenderPassBeginInfo resolved{};
     const VkRenderPassBeginInfo* begin = pRenderPassBegin;

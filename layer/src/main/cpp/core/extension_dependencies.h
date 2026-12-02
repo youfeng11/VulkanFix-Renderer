@@ -19,6 +19,7 @@ struct ExtensionDependencyPlan {
   std::vector<const char *> names;
   std::string missing;
 };
+bool registry_knows_extension(const char* name);
 ExtensionDependencyPlan
 close_extension_dependencies(const std::vector<const char *> &requested,
                              const ExtensionEnvironment &environment);

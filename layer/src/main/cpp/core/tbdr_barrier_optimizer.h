@@ -6,15 +6,16 @@
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <vulkan/vulkan.h>
+#include "transfer_barrier_run.h"
 
 /**
  * Removes duplicate barriers and adjacent graphics or transfer dependencies covered by
  * a full device memory barrier when no action intervenes.
- * Execution scopes, access masks, ownership transfers, layout transitions and
- * extension chains are preserved. Access masks alone cannot prove that a
- * barrier has no execution effect, or justify narrowing its stage masks.
+ * Also groups the device visibility of legacy transfer barriers on devices
+ * with complete command tracking.
  */
 class TBDRBarrierOptimizer {
   public:
@@ -54,18 +55,26 @@ class TBDRBarrierOptimizer {
         bool full_device_memory = false;
         std::atomic<bool> hasLastBarrier{false};
         std::atomic<bool> valid{true};
+        vkfix::TransferBarrierRun transfers;
+        bool batch_transfers = false;
     };
 
     // High-frequency action notification (called on draw, dispatch, copy, clear, blit)
     // Marks that rendering/state commands occurred on this command buffer since last barrier.
     inline void on_cmd_action(VkCommandBuffer cmd) {
-        if (!is_enabled() || cmd == VK_NULL_HANDLE)
+        if (cmd == VK_NULL_HANDLE || (!is_enabled() && !has_transfer_devices()))
             return;
         invalidate(cmd);
     }
 
+    inline void on_cmd_transfer(VkCommandBuffer cmd) {
+        if (cmd == VK_NULL_HANDLE || (!is_enabled() && !has_transfer_devices()))
+            return;
+        invalidate(cmd, true);
+    }
+
     // Command buffer lifecycle hooks
-    void on_cmd_begin(VkCommandBuffer cmd);
+    void on_cmd_begin(VkCommandBuffer cmd, VkDevice device = VK_NULL_HANDLE);
     void on_cmd_reset(VkCommandBuffer cmd);
     void on_cmd_free(VkCommandBuffer cmd);
 
@@ -76,6 +85,14 @@ class TBDRBarrierOptimizer {
     }
     void set_enabled(bool enabled);
     void on_untracked_command(const char *name);
+    static bool state_only_command(const char *name);
+    void enable_transfer_batching(VkDevice device);
+    void forget_transfer_device(VkDevice device);
+    bool tracks_transfers(VkDevice device) const;
+    void transfer_barrier(VkCommandBuffer cmd, PFN_vkCmdPipelineBarrier record,
+        VkPipelineStageFlags &src, VkPipelineStageFlags &dst, VkDependencyFlags flags,
+        uint32_t memory_count, const VkMemoryBarrier *&memory, uint32_t buffer_count,
+        uint32_t image_count, VkMemoryBarrier &scratch);
 
     // Statistics
     struct Stats {
@@ -104,18 +121,27 @@ class TBDRBarrierOptimizer {
         return cache;
     }
     const std::shared_ptr<CmdTracker> &get_or_create_tracker(VkCommandBuffer cmd);
-    void invalidate_slow(VkCommandBuffer cmd, TrackerCache &cache);
-    void invalidate(VkCommandBuffer cmd) {
+    bool has_transfer_devices() const {
+        return m_transfer_device_count.load(std::memory_order_relaxed) != 0;
+    }
+    static void record_action(VkCommandBuffer cmd, CmdTracker &tracker, bool transfer) {
+        tracker.hasLastBarrier.store(false, std::memory_order_relaxed);
+        if (!tracker.batch_transfers) return;
+        if (transfer) tracker.transfers.transfer();
+        else tracker.transfers.finish(cmd);
+    }
+    void invalidate_slow(VkCommandBuffer cmd, TrackerCache &cache, bool transfer);
+    void invalidate(VkCommandBuffer cmd, bool transfer = false) {
         auto &cache = local_cache();
         if (cmd == cache.cmd) {
             if (cache.tracker && cache.tracker->valid.load(std::memory_order_relaxed)) {
-                cache.tracker->hasLastBarrier.store(false, std::memory_order_relaxed);
+                record_action(cmd, *cache.tracker, transfer);
                 return;
             }
             if (!cache.tracker && cache.creation_epoch == m_creation_epoch.load(std::memory_order_acquire))
                 return;
         }
-        invalidate_slow(cmd, cache);
+        invalidate_slow(cmd, cache, transfer);
     }
     enum class MemoryScope { Other, FullDevice, CoveredDeviceCommands };
     static MemoryScope memory_scope(VkPipelineStageFlags2 src, VkAccessFlags2 src_access,
@@ -129,9 +155,13 @@ class TBDRBarrierOptimizer {
     mutable std::mutex m_tracker_mutex;
     std::atomic<uint64_t> m_creation_epoch{0};
     std::unordered_map<uint64_t, std::shared_ptr<CmdTracker>> m_trackers;
+    mutable std::shared_mutex m_transfer_devices_mutex;
+    std::unordered_set<VkDevice> m_transfer_devices;
+    std::atomic<uint32_t> m_transfer_device_count{0};
 
     std::atomic<uint64_t> m_stat_total{0};
     std::atomic<uint64_t> m_stat_eliminated{0};
+    std::atomic<uint64_t> m_stat_narrowed{0};
 };
 
 #endif // TBDR_BARRIER_OPTIMIZER_H

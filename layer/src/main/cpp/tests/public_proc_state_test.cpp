@@ -1,11 +1,18 @@
 #include "core/public_proc_state.h"
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <new>
 
 namespace { bool fail_allocation = false; unsigned failures = 0;
 unsigned inventories = 0;
 void check(bool ok, const char* text) { std::printf("%s: %s\n", ok ? "PASS" : "FAIL", text); failures += !ok; }
+VKAPI_ATTR void VKAPI_CALL unused_native() {}
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL native_instance(VkInstance, const char* name) {
+    return !std::strcmp(name, "vkCmdCopyImage2") || !std::strcmp(name, "vkCmdBindShadersEXT") ?
+        unused_native : nullptr;
+}
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL native_device(VkDevice, const char*) { return nullptr; }
 }
 void* operator new(std::size_t size) {
     if (fail_allocation) throw std::bad_alloc();
@@ -35,6 +42,16 @@ int main() {
     check(allowed(da, "vkCmdBeginDebugUtilsLabelEXT") && !allowed(db, "vkCmdBeginDebugUtilsLabelEXT"), "device commands inherit only their own instance enablement");
     check(allowed(db, "vkCmdBindVertexBuffers2EXT") && !allowed(da, "vkCmdBindVertexBuffers2EXT"), "any explicitly enabled extension owner authorizes a shared command");
     check(!allowed(da, "vkGetPhysicalDeviceProperties") && !allowed(da, "vkCreateInstance") && !allowed(da, "vkCreateDevice"), "device query excludes physical, instance and global commands");
+    const auto none_tracked = [](const char*) { return false; };
+    const auto guarded_copy = [](const char* name) { return !std::strcmp(name, "vkCmdCopyImage2"); };
+    const auto copy_blocker = untracked_recording_route(da, none_tracked, native_instance, native_device);
+    check(copy_blocker && !std::strcmp(copy_blocker, "vkCmdCopyImage2"),
+          "a core recording entry exposed only through GIPA still requires tracking");
+    check(!untracked_recording_route(da, guarded_copy, native_instance, native_device),
+          "guarding the GIPA boundary closes the route when other extensions are disabled");
+    const auto extension_blocker = untracked_recording_route(db, guarded_copy, native_instance, native_device);
+    check(extension_blocker && !std::strcmp(extension_blocker, "vkCmdBindShadersEXT"),
+          "an enabled extension must cover every exposed recording entry");
     check(public_instance_proc_allowed({}, *proc_metadata("vkCreateInstance"), nullptr) &&
           public_instance_proc_allowed({}, *proc_metadata("vkGetInstanceProcAddr"), nullptr) &&
           !public_instance_proc_allowed({}, *proc_metadata("vkDestroyDevice"), nullptr), "null instance exposes only global commands and GIPA");

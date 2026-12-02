@@ -28,7 +28,9 @@ template <class B> bool ordinary_image(const B &b) {
 bool option(const char *v, bool fallback) {
     return v && *v ? !strcmp(v, "1") || !strcasecmp(v, "true") || !strcasecmp(v, "on") : fallback;
 }
-bool state_only_command(const char* name) {
+} // namespace
+
+bool TBDRBarrierOptimizer::state_only_command(const char* name) {
     // Exact names only: vkCmdSetEvent, for example, is synchronization rather
     // than state. These commands affect later draws, whose action hooks close
     // the dedup window; they cannot access resources between two barriers.
@@ -36,14 +38,26 @@ bool state_only_command(const char* name) {
         "vkCmdSetViewport", "vkCmdSetScissor", "vkCmdSetLineWidth", "vkCmdSetDepthBias",
         "vkCmdSetBlendConstants", "vkCmdSetDepthBounds", "vkCmdSetStencilCompareMask",
         "vkCmdSetStencilWriteMask", "vkCmdSetStencilReference", "vkCmdSetViewportWithCount",
-        "vkCmdSetViewportWithCountEXT", "vkCmdSetScissorWithCount", "vkCmdSetScissorWithCountEXT"
+        "vkCmdSetViewportWithCountEXT", "vkCmdSetScissorWithCount", "vkCmdSetScissorWithCountEXT",
+        "vkCmdSetCullMode", "vkCmdSetCullModeEXT", "vkCmdSetFrontFace", "vkCmdSetFrontFaceEXT",
+        "vkCmdSetDepthBiasEnable", "vkCmdSetDepthBiasEnableEXT", "vkCmdSetDepthBoundsTestEnable",
+        "vkCmdSetDepthBoundsTestEnableEXT", "vkCmdSetDepthCompareOp", "vkCmdSetDepthCompareOpEXT",
+        "vkCmdSetDepthTestEnable", "vkCmdSetDepthTestEnableEXT", "vkCmdSetDepthWriteEnable",
+        "vkCmdSetDepthWriteEnableEXT", "vkCmdSetStencilOp", "vkCmdSetStencilOpEXT",
+        "vkCmdSetStencilTestEnable", "vkCmdSetStencilTestEnableEXT", "vkCmdSetLineStipple",
+        "vkCmdSetLineStippleEXT", "vkCmdSetLineStippleKHR", "vkCmdPushDescriptorSet",
+        "vkCmdPushDescriptorSetKHR", "vkCmdPushDescriptorSet2", "vkCmdPushDescriptorSet2KHR",
+        "vkCmdPushDescriptorSetWithTemplate", "vkCmdPushDescriptorSetWithTemplateKHR",
+        "vkCmdPushDescriptorSetWithTemplate2", "vkCmdPushDescriptorSetWithTemplate2KHR",
+        "vkCmdSetRenderingAttachmentLocations", "vkCmdSetRenderingAttachmentLocationsKHR",
+        "vkCmdSetRenderingInputAttachmentIndices", "vkCmdSetRenderingInputAttachmentIndicesKHR",
+        "vkCmdBeginDebugUtilsLabelEXT", "vkCmdEndDebugUtilsLabelEXT", "vkCmdInsertDebugUtilsLabelEXT"
     };
     if (name)
         for (const auto* command : commands)
             if (!strcmp(name, command)) return true;
     return false;
 }
-} // namespace
 TBDRBarrierOptimizer &TBDRBarrierOptimizer::get() {
     static TBDRBarrierOptimizer value;
     return value;
@@ -82,9 +96,31 @@ void TBDRBarrierOptimizer::maybe_log_stats() {
     if (total < previous + 1024 ||
         !last.compare_exchange_strong(previous, total, std::memory_order_relaxed))
         return;
-    LOGI("TBDR stats: total=%llu eliminated=%llu (stages/access/ownership preserved)",
+    LOGI("TBDR stats: total=%llu eliminated=%llu transfer_scopes=%llu",
          (unsigned long long)total,
-         (unsigned long long)m_stat_eliminated.load(std::memory_order_relaxed));
+         (unsigned long long)m_stat_eliminated.load(std::memory_order_relaxed),
+         (unsigned long long)m_stat_narrowed.load(std::memory_order_relaxed));
+}
+void TBDRBarrierOptimizer::enable_transfer_batching(VkDevice device) {
+    if (!device || !is_enabled() || !m_dedup_consecutive.load(std::memory_order_relaxed)) return;
+    try {
+        std::unique_lock<std::shared_mutex> lock(m_transfer_devices_mutex);
+        if (m_transfer_devices.insert(device).second)
+            m_transfer_device_count.fetch_add(1, std::memory_order_relaxed);
+    } catch (const std::bad_alloc&) {
+        // Recording can continue without batching.
+    }
+}
+void TBDRBarrierOptimizer::forget_transfer_device(VkDevice device) {
+    if (!has_transfer_devices()) return;
+    std::unique_lock<std::shared_mutex> lock(m_transfer_devices_mutex);
+    if (m_transfer_devices.erase(device))
+        m_transfer_device_count.fetch_sub(1, std::memory_order_relaxed);
+}
+bool TBDRBarrierOptimizer::tracks_transfers(VkDevice device) const {
+    if (!has_transfer_devices()) return false;
+    std::shared_lock<std::shared_mutex> lock(m_transfer_devices_mutex);
+    return m_transfer_devices.count(device) != 0;
 }
 const std::shared_ptr<TBDRBarrierOptimizer::CmdTracker> &
 TBDRBarrierOptimizer::get_or_create_tracker(VkCommandBuffer cmd) {
@@ -96,25 +132,36 @@ TBDRBarrierOptimizer::get_or_create_tracker(VkCommandBuffer cmd) {
     m_creation_epoch.fetch_add(1, std::memory_order_release);
     return inserted->second;
 }
-void TBDRBarrierOptimizer::invalidate_slow(VkCommandBuffer cmd, TrackerCache &cache) {
-    std::lock_guard<std::mutex> lock(m_tracker_mutex);
-    const auto it = m_trackers.find((uint64_t)(uintptr_t)cmd);
-    cache.cmd = cmd;
-    if (it == m_trackers.end()) {
-        cache.tracker.reset();
-        // A barrier recorded on another thread may create the missing tracker.
-        cache.creation_epoch = m_creation_epoch.load(std::memory_order_relaxed);
-        return;
+void TBDRBarrierOptimizer::invalidate_slow(VkCommandBuffer cmd, TrackerCache &cache, bool transfer) {
+    {
+        std::lock_guard<std::mutex> lock(m_tracker_mutex);
+        const auto it = m_trackers.find((uint64_t)(uintptr_t)cmd);
+        cache.cmd = cmd;
+        if (it == m_trackers.end()) {
+            cache.tracker.reset();
+            // A barrier recorded on another thread may create the missing tracker.
+            cache.creation_epoch = m_creation_epoch.load(std::memory_order_relaxed);
+            return;
+        }
+        cache.tracker = it->second;
     }
-    cache.tracker = it->second;
-    cache.tracker->hasLastBarrier.store(false, std::memory_order_relaxed);
+    record_action(cmd, *cache.tracker, transfer);
 }
-void TBDRBarrierOptimizer::on_cmd_begin(VkCommandBuffer cmd) {
+void TBDRBarrierOptimizer::on_cmd_begin(VkCommandBuffer cmd, VkDevice device) {
+    const bool batching = tracks_transfers(device);
     std::lock_guard<std::mutex> lock(m_tracker_mutex);
     auto it = m_trackers.find((uint64_t)(uintptr_t)cmd);
     if (it != m_trackers.end()) {
         it->second->hasLastBarrier.store(false, std::memory_order_relaxed);
         it->second->signature.clear();
+        it->second->transfers.discard();
+        it->second->batch_transfers = batching;
+    } else if (batching) {
+        try {
+            get_or_create_tracker(cmd)->batch_transfers = true;
+        } catch (const std::bad_alloc&) {
+            // Recording can continue without batching.
+        }
     }
 }
 void TBDRBarrierOptimizer::on_cmd_reset(VkCommandBuffer cmd) {
@@ -126,10 +173,32 @@ void TBDRBarrierOptimizer::on_cmd_free(VkCommandBuffer cmd) {
     if (it != m_trackers.end()) {
         it->second->valid.store(false, std::memory_order_relaxed);
         it->second->hasLastBarrier.store(false, std::memory_order_relaxed);
+        it->second->transfers.discard();
         // TLS holds ownership until it observes invalidation; raw pointers into
         // a bounded retirement list can become dangling after command churn.
         m_trackers.erase(it);
     }
+}
+
+void TBDRBarrierOptimizer::transfer_barrier(VkCommandBuffer cmd, PFN_vkCmdPipelineBarrier record,
+    VkPipelineStageFlags &src, VkPipelineStageFlags &dst, VkDependencyFlags flags,
+    uint32_t memory_count, const VkMemoryBarrier *&memory, uint32_t buffer_count,
+    uint32_t image_count, VkMemoryBarrier &scratch) {
+    if (!has_transfer_devices()) return;
+    if (!is_enabled()) {
+        on_cmd_action(cmd); // A pending barrier must still reach the driver.
+        return;
+    }
+    auto &cache = local_cache();
+    if (cache.cmd != cmd || !cache.tracker || !cache.tracker->valid.load(std::memory_order_relaxed)) {
+        // A new recording thread cannot reuse another command's window.
+        invalidate(cmd);
+        return;
+    }
+    auto &tracker = *cache.tracker;
+    if (tracker.batch_transfers && tracker.transfers.apply(cmd, record, src, dst, flags, memory_count,
+                                                          memory, buffer_count, image_count, scratch))
+        m_stat_narrowed.fetch_add(1, std::memory_order_relaxed);
 }
 TBDRBarrierOptimizer::MemoryScope TBDRBarrierOptimizer::memory_scope(
     VkPipelineStageFlags2 src, VkAccessFlags2 src_access, VkPipelineStageFlags2 dst,
@@ -281,5 +350,6 @@ bool TBDRBarrierOptimizer::optimize_pipeline_barrier1(
 }
 TBDRBarrierOptimizer::Stats TBDRBarrierOptimizer::get_stats() const {
     return {m_stat_total.load(std::memory_order_relaxed),
-            m_stat_eliminated.load(std::memory_order_relaxed), 0, 0, 0};
+            m_stat_eliminated.load(std::memory_order_relaxed),
+            m_stat_narrowed.load(std::memory_order_relaxed), 0, 0};
 }

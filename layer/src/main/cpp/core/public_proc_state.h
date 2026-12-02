@@ -23,4 +23,7 @@ void invalidate_public_device_extensions(VkInstance);
 bool public_device_proc_allowed(VkDevice, const ProcMetadata&);
 using DeviceExtensionInventory = VkResult (*)(VkInstance, std::vector<std::string>&);
 bool public_instance_proc_allowed(VkInstance, const ProcMetadata&, DeviceExtensionInventory);
+// Returns the first untracked recording entry point, or nullptr for a closed route.
+const char* untracked_recording_route(VkDevice, bool (*tracked)(const char*),
+                                     PFN_vkGetInstanceProcAddr, PFN_vkGetDeviceProcAddr);
 } // namespace vkfix

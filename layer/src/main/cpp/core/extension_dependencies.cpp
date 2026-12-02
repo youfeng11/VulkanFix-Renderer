@@ -114,6 +114,8 @@ struct Resolver {
 };
 } // namespace
 
+bool registry_knows_extension(const char* name) { return name && find(name); }
+
 ExtensionDependencyPlan
 close_extension_dependencies(const std::vector<const char *> &requested,
                              const ExtensionEnvironment &environment) {

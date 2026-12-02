@@ -8,6 +8,46 @@
 #include <new>
 #include <vector>
 #include <string>
+
+namespace {
+template <const char* Name, typename Info>
+VKAPI_ATTR void VKAPI_CALL guarded_copy(VkCommandBuffer cmd, const Info* info) {
+    TBDRBarrierOptimizer::get().on_cmd_action(cmd);
+    const auto device = LayerManager::get().get_device_for_cmd(cmd);
+    if (!device) return;
+    using Copy = void (VKAPI_PTR *)(VkCommandBuffer, const Info*);
+    const auto native = reinterpret_cast<Copy>(get_real_proc(VK_NULL_HANDLE, device, Name));
+    if (native) native(cmd, info);
+}
+
+#define COPY_LIST(X) \
+    X(vkCmdCopyBuffer2, VkCopyBufferInfo2) X(vkCmdCopyBuffer2KHR, VkCopyBufferInfo2) \
+    X(vkCmdCopyImage2, VkCopyImageInfo2) X(vkCmdCopyImage2KHR, VkCopyImageInfo2) \
+    X(vkCmdCopyBufferToImage2, VkCopyBufferToImageInfo2) X(vkCmdCopyBufferToImage2KHR, VkCopyBufferToImageInfo2) \
+    X(vkCmdCopyImageToBuffer2, VkCopyImageToBufferInfo2) X(vkCmdCopyImageToBuffer2KHR, VkCopyImageToBufferInfo2) \
+    X(vkCmdBlitImage2, VkBlitImageInfo2) X(vkCmdBlitImage2KHR, VkBlitImageInfo2) \
+    X(vkCmdResolveImage2, VkResolveImageInfo2) X(vkCmdResolveImage2KHR, VkResolveImageInfo2)
+#define COPY_NAME(name, info) constexpr char name##_name[] = #name;
+COPY_LIST(COPY_NAME)
+#undef COPY_NAME
+
+PFN_vkVoidFunction guarded_copy_proc(const char* name) {
+#define COPY_MATCH(cmd, info) \
+    if (!strcmp(name, #cmd)) return reinterpret_cast<PFN_vkVoidFunction>(guarded_copy<cmd##_name, info>);
+    COPY_LIST(COPY_MATCH)
+#undef COPY_MATCH
+    return nullptr;
+}
+#undef COPY_LIST
+
+bool command_buffer_lifecycle_proc(const char* name) {
+    return !strcmp(name, "vkBeginCommandBuffer") || !strcmp(name, "vkEndCommandBuffer") ||
+        !strcmp(name, "vkResetCommandBuffer") || !strcmp(name, "vkAllocateCommandBuffers") ||
+        !strcmp(name, "vkFreeCommandBuffers") || !strcmp(name, "vkResetCommandPool") ||
+        !strcmp(name, "vkDestroyCommandPool") || !strcmp(name, "vkDestroyDevice");
+}
+}
+
 extern "C" {
 static inline PFN_vkVoidFunction lookup_layer_proc(const char* pName, bool is_device_only) {
     if (!pName) return NULL;
@@ -355,9 +395,15 @@ static inline PFN_vkVoidFunction lookup_layer_proc(const char* pName, bool is_de
     return NULL;
 }
 
-static PFN_vkVoidFunction track_native_command(const char *name, PFN_vkVoidFunction proc) {
-    if (proc && strncmp(name, "vkCmd", 5) == 0 && TBDRBarrierOptimizer::get().is_enabled())
-        TBDRBarrierOptimizer::get().on_untracked_command(name);
+static PFN_vkVoidFunction track_native_command(const char *name, PFN_vkVoidFunction proc,
+                                               bool guard_copies = false) {
+    if (proc && strncmp(name, "vkCmd", 5) == 0) {
+        if (guard_copies) {
+            if (auto guarded = guarded_copy_proc(name)) return guarded;
+        }
+        if (TBDRBarrierOptimizer::get().is_enabled())
+            TBDRBarrierOptimizer::get().on_untracked_command(name);
+    }
     return proc;
 }
 
@@ -387,7 +433,7 @@ VK_LAYER_EXPORT PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance i
     init_real_vulkan();
     PFN_vkGetInstanceProcAddr real_gipa = get_real_instance_proc_addr();
     if (real_gipa) {
-        return track_native_command(pName, real_gipa(instance, pName));
+        return track_native_command(pName, real_gipa(instance, pName), true);
     }
     return NULL;
 }
@@ -410,8 +456,12 @@ VK_LAYER_EXPORT PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice devic
     init_real_vulkan();
     PFN_vkGetDeviceProcAddr real_gdpa = get_real_device_proc_addr();
 
-    // Native shortcuts must not hide actions while exact barrier dedup is active.
-    if (strncmp(pName, "vkCmd", 5) == 0 && TBDRBarrierOptimizer::get().is_enabled()) {
+    // Keep the tracked recording route even when a different device disables dedup.
+    auto& optimizer = TBDRBarrierOptimizer::get();
+    const bool batching = optimizer.tracks_transfers(device);
+    const bool recording = strncmp(pName, "vkCmd", 5) == 0;
+    if ((recording && (optimizer.is_enabled() || batching)) ||
+        (batching && command_buffer_lifecycle_proc(pName))) {
         if (auto tracked = lookup_layer_proc(pName, true))
             return tracked;
     }
@@ -441,7 +491,7 @@ VK_LAYER_EXPORT PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice devic
         if (real_gdpa) {
             PFN_vkVoidFunction real_fn = real_gdpa(device, pName);
             if (real_fn)
-                return track_native_command(pName, real_fn);
+                return track_native_command(pName, real_fn, batching);
         }
     }
 
@@ -450,10 +500,33 @@ VK_LAYER_EXPORT PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice devic
         return matched;
 
     if (real_gdpa && device != VK_NULL_HANDLE) {
-        return track_native_command(pName, real_gdpa(device, pName));
+        return track_native_command(pName, real_gdpa(device, pName), batching);
     }
 
     return NULL;
 }
 
+}
+
+namespace vkfix {
+void configure_legacy_transfer_batching(VkDevice device) {
+    auto& optimizer = TBDRBarrierOptimizer::get();
+    if (!optimizer.is_enabled()) return;
+    auto& manager = LayerManager::get();
+    const auto& dispatch = manager.get_dispatch_table(device);
+    const auto api = dispatch.capabilities.api_version();
+    if (!dispatch.CmdPipelineBarrier || VK_API_VERSION_VARIANT(api) != 0 || api >= VK_API_VERSION_1_2) return;
+    const auto tracked = [](const char* name) {
+        if (TBDRBarrierOptimizer::state_only_command(name)) return true;
+        if (LayerManager::get().get_custom_proc(name)) return false;
+        return lookup_layer_proc(name, true) || guarded_copy_proc(name);
+    };
+    if (const auto blocker = untracked_recording_route(device, tracked, get_real_instance_proc_addr(),
+                                                       get_real_device_proc_addr())) {
+        LOGI("Transfer barrier batching unavailable: %s", blocker);
+        return;
+    }
+    optimizer.enable_transfer_batching(device);
+    if (optimizer.tracks_transfers(device)) LOGI("Transfer barrier batching enabled");
+}
 }
