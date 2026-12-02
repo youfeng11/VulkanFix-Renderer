@@ -456,11 +456,11 @@ bool Synchronization2Module::on_cmd_wait_events2(
 
 bool Synchronization2Module::on_cmd_pipeline_barrier2(
     VkCommandBuffer commandBuffer,
-    const VkDependencyInfo* pDependencyInfo
+    const VkDependencyInfo* pDependencyInfo,
+    VkDevice device,
+    const vkfix::policy::ImageCommandPolicy& attachments
 ) {
-    VkDevice device = LayerManager::get().get_device_for_cmd(commandBuffer);
-    const auto attachments = LayerManager::get().image_command_policy(device);
-    if (is_device_native(device) && !attachments.legacy_layouts) {
+    if (!attachments.legacy_layouts && is_device_native(device)) {
         const auto& dt = LayerManager::get().get_dispatch_table(device);
         if (dt.CmdPipelineBarrier2) {
             return false;

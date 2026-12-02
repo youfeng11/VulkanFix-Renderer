@@ -60,7 +60,9 @@ public:
 
     bool on_cmd_pipeline_barrier2(
         VkCommandBuffer commandBuffer,
-        const VkDependencyInfo* pDependencyInfo) override;
+        const VkDependencyInfo* pDependencyInfo,
+        VkDevice device,
+        const vkfix::policy::ImageCommandPolicy& attachments) override;
 
     bool on_cmd_write_timestamp2(
         VkCommandBuffer commandBuffer,

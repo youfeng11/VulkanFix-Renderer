@@ -170,10 +170,12 @@ void SynchronizationCommands::barrier2(
     VkCommandBuffer commandBuffer,
     const VkDependencyInfo* pDependencyInfo
 ) {
-    const auto attachment_device = context_.device_for_command(context_.owner,commandBuffer);
-    const auto policy = context_.policy_for_device(context_.owner,attachment_device);
-    if (policy.legacy_layouts &&
-        context_.synchronization_module && context_.synchronization_module->is_enabled() && context_.synchronization_module->on_cmd_pipeline_barrier2(commandBuffer,pDependencyInfo)) return;
+    const auto device = context_.device_for_command(context_.owner,commandBuffer);
+    const auto policy = context_.policy_for_device(context_.owner,device);
+    auto* synchronization = context_.synchronization_module;
+    const bool use_module = synchronization && synchronization->is_enabled();
+    if (policy.legacy_layouts && use_module &&
+        synchronization->on_cmd_pipeline_barrier2(commandBuffer,pDependencyInfo,device,policy)) return;
     if (vkfix::MultiviewCommands::get().unsupported(commandBuffer)) return;
     const VkDependencyInfo* pInfoToUse = pDependencyInfo;
     static thread_local TBDRBarrierOptimizer::ScratchStorage2 storage;
@@ -212,13 +214,7 @@ void SynchronizationCommands::barrier2(
         }
     }
 
-    if (context_.synchronization_module && context_.synchronization_module->is_enabled()) {
-        if (context_.synchronization_module->on_cmd_pipeline_barrier2(commandBuffer, info)) {
-            return;
-        }
-    }
-
-    const auto device = attachment_device;
+    if (use_module && synchronization->on_cmd_pipeline_barrier2(commandBuffer,info,device,policy)) return;
     const auto& dt = *context_.backend_for_device(context_.owner,device);
     if (dt.CmdPipelineBarrier2) {
         auto& optimizer = TBDRBarrierOptimizer::get();

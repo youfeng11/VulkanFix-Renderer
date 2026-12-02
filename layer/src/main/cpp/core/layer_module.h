@@ -4,6 +4,8 @@
 #include "vk_common.h"
 #include <vector>
 
+namespace vkfix::policy { struct ImageCommandPolicy; }
+
 /**
  * Interface IVulkanLayerModule
  * Represents a modular Vulkan extension emulation, feature supplement,
@@ -343,7 +345,9 @@ public:
 
     virtual bool on_cmd_pipeline_barrier2(
         VkCommandBuffer commandBuffer,
-        const VkDependencyInfo* pDependencyInfo) { return false; }
+        const VkDependencyInfo* pDependencyInfo,
+        VkDevice device,
+        const vkfix::policy::ImageCommandPolicy& attachments) { return false; }
 
     virtual bool on_cmd_write_timestamp2(
         VkCommandBuffer commandBuffer,

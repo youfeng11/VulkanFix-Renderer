@@ -83,10 +83,15 @@ struct Observer : IVulkanLayerModule {
     bool handled = false;
     unsigned calls = 0;
     const VkDependencyInfo* observed = nullptr;
+    VkDevice device{};
+    vkfix::policy::ImageCommandPolicy policy{};
     std::vector<VkImageLayout> new_layouts;
     const char* get_name() const override { return "image command observer"; }
-    bool on_cmd_pipeline_barrier2(VkCommandBuffer, const VkDependencyInfo* info) override {
+    bool on_cmd_pipeline_barrier2(VkCommandBuffer, const VkDependencyInfo* info, VkDevice owner,
+                                  const vkfix::policy::ImageCommandPolicy& attachments) override {
         ++calls; observed = info;
+        device = owner;
+        policy = attachments;
         new_layouts.clear();
         for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i)
             new_layouts.push_back(info->pImageMemoryBarriers[i].newLayout);
@@ -183,9 +188,14 @@ void run_image_command_runtime_regressions(void (*check)(bool,const char*)) {
         check(p.event_stage2 == event_stage && p.names == std::vector<std::string>{"vkCmdResetEvent2KHR","vkCmdResetEvent2"},
             "image command runtime preserves the KHR-to-core event2 resolver order and full 64-bit stage mask");
         VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO}; observer.handled = !i; const auto backends = p.backends;
+        const auto policies = p.policies;
         sync.barrier2(p.command,&dependency);
-        check(observer.calls == 1 && observer.observed == &dependency && p.barriers2 == i && p.backends == backends + i,
-            "image command runtime sends original legacy barrier2 inputs to emulation before optimizer and native lookup");
+        check(observer.calls == 1 && observer.observed == &dependency && p.barriers2 == i && p.backends == backends + i &&
+              p.policies == policies + 1 && observer.device == p.device &&
+              observer.policy.native_routes == p.policy.native_routes &&
+              observer.policy.legacy_layouts == p.policy.legacy_layouts &&
+              observer.policy.replay_attachments == p.policy.replay_attachments,
+            "image command runtime shares one device policy lookup with barrier2 emulation and preserves the native fallback");
         if (!p.policy.legacy_layouts) {
             LayoutCompat::get().set_device_emulated(p.device,true);
             VkImageMemoryBarrier2 common{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
