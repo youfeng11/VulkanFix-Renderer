@@ -1,5 +1,6 @@
 #pragma once
 #include "multiview_descriptors.h"
+#include "pipe/command_replay.h"
 #include <functional>
 #include <type_traits>
 
@@ -35,7 +36,8 @@ public:
     VkResult error(VkCommandBuffer);
     bool record_error(VkCommandBuffer, VkResult);
     void forget(VkCommandBuffer);
-    void forget_pool(VkDevice, VkCommandPool);
+    void reset(VkCommandBuffer, bool release_resources);
+    void forget_pool(VkDevice, VkCommandPool, bool keep_storage = false);
     void forget_device(VkDevice);
     bool unsupported(VkCommandBuffer);
     bool capture_conditional(VkCommandBuffer, bool begin, Replay action, Replay cleanup = {});
@@ -65,16 +67,26 @@ public:
         uint32_t, const void*, PFN_vkCmdPushConstants);
 private:
     struct Recording;
+    struct RecordingStorage {
+        VkDevice device{};
+        VkCommandPool pool{};
+        std::vector<pipe::RecordedCommand> actions;
+        std::vector<pipe::RecordedCommand> state_actions;
+    };
     std::shared_ptr<Recording> acquire(VkCommandBuffer);
 
     bool capture_impl(VkCommandBuffer, bool, void*, Replay(*)(void*, MultiviewDescriptorArena&, bool&, VkDevice),
                       bool split, int query_delta);
     bool capture_query(VkCommandBuffer, VkQueryPool, uint32_t, VkQueryControlFlags, PFN_vkCmdBeginQuery, PFN_vkCmdEndQuery, bool);
-    void retire(const std::shared_ptr<Recording>&);
+    void retire(const std::shared_ptr<Recording>&, RecordingStorage* storage = nullptr);
+    RecordingStorage detach(VkCommandBuffer, bool keep_storage);
+    void save_storage(VkCommandBuffer, RecordingStorage&&);
     std::mutex mutex_;
     std::unordered_map<VkCommandBuffer, std::shared_ptr<Recording>> recordings_;
+    std::unordered_map<VkCommandBuffer, RecordingStorage> storage_;
     std::map<VkDevice, std::vector<std::weak_ptr<Recording>>> live_;
     std::atomic<uint32_t> active_{0};
     std::atomic<uint32_t> tracked_{0};
+
 };
 }

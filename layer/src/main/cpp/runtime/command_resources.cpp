@@ -189,7 +189,7 @@ VkResult CommandResources::reset(
     if (dt.ResetCommandBuffer) {
         const auto result = dt.ResetCommandBuffer(commandBuffer, flags);
         if (result == VK_SUCCESS) {
-            vkfix::MultiviewCommands::get().forget(commandBuffer);
+            vkfix::MultiviewCommands::get().reset(commandBuffer, flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT);
             vkfix::ImageTypeCopy::get().forget(commandBuffer);
         }
         return result;
@@ -219,10 +219,10 @@ void CommandResources::remember_pool(VkCommandPool pool, uint32_t family) {
     }
 }
 
-void CommandResources::retire_pool(VkCommandPool pool, bool destroyed) {
+void CommandResources::retire_pool(VkCommandPool pool, bool destroyed, bool release_resources) {
     const auto device = context_.device;
     vkfix::ImageTypeCopy::get().forget_pool(device,pool);
-    vkfix::MultiviewCommands::get().forget_pool(device, pool);
+    vkfix::MultiviewCommands::get().forget_pool(device, pool, !destroyed && !release_resources);
     const auto commands = context_.execution->reset_pool(device,pool,destroyed);
     // Never hold the ownership lock while entering module/native resource
     // cleanup. The caller externally synchronizes access to this pool.
@@ -279,7 +279,7 @@ VkResult CommandResources::reset_pool(VkCommandPool pool, VkCommandPoolResetFlag
     const auto result = native(context_.device,pool,flags);
     if (result == VK_SUCCESS) {
         VertexStoreEmulator::get().clear_pool(context_.device,pool);
-        retire_pool(pool,false);
+        retire_pool(pool, false, flags & VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT);
     }
     return result;
 }

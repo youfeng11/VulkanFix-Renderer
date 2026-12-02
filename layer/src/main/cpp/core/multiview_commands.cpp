@@ -730,7 +730,7 @@ std::shared_ptr<MultiviewCommands::Recording> MultiviewCommands::acquire(VkComma
     std::lock_guard<std::mutex> lock(mutex_);
     const auto found = recordings_.find(cmd); return found == recordings_.end() ? nullptr : found->second;
 }
-void MultiviewCommands::retire(const std::shared_ptr<Recording>& record) {
+void MultiviewCommands::retire(const std::shared_ptr<Recording>& record, RecordingStorage* storage) {
     std::lock_guard<std::mutex> lock(record->mutex);
     if (record->scope) { record->scope = false; active_.fetch_sub(1, std::memory_order_release); }
     if (record->dynamic_secondary) {
@@ -738,6 +738,13 @@ void MultiviewCommands::retire(const std::shared_ptr<Recording>& record) {
         active_.fetch_sub(1, std::memory_order_release);
     }
     record->alive = false; record->actions.clear(); record->state_actions.clear(); record->arena.release();
+    if (storage) {
+        storage->device = record->device;
+        storage->pool = record->pool;
+        // Secondary references retain this retired Recording, never its next incarnation.
+        storage->actions.swap(record->actions);
+        storage->state_actions.swap(record->state_actions);
+    }
     record->pass.reset(); record->framebuffer.reset(); record->attachments.clear();
     record->final_transitions.clear(); record->subpass_transitions.clear(); record->post_subpass_transitions.clear(); record->manual_layouts.clear(); record->linear_attachments.clear(); record->alias_initializations.clear(); record->alias_incoming.clear(); record->alias_outgoing.clear();
     record->volume = nullptr; record->volumes.clear();
@@ -747,10 +754,14 @@ void MultiviewCommands::retire(const std::shared_ptr<Recording>& record) {
 }
 VkResult MultiviewCommands::begin(VkDevice device, VkCommandBuffer cmd, VkCommandPool pool,
     const VkCommandBufferBeginInfo& info, bool aspects, Callbacks callbacks, bool dynamic_inheritance) {
-    forget(cmd);
+    auto storage = detach(cmd, true);
     try {
         auto record = std::make_shared<Recording>();
         record->device = device; record->pool = pool; record->native_aspects = aspects; record->callbacks = callbacks;
+        if (storage.device == device && storage.pool == pool) {
+            record->actions.swap(storage.actions);
+            record->state_actions.swap(storage.state_actions);
+        }
         if (info.pInheritanceInfo &&
             (dynamic_inheritance || (info.flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT))) {
             for (auto node = static_cast<const VkBaseInStructure*>(info.pInheritanceInfo->pNext); node; node = node->pNext) {
@@ -1091,17 +1102,64 @@ VkResult MultiviewCommands::error(VkCommandBuffer cmd) {
     auto record = acquire(cmd); if (!record) return VK_SUCCESS;
     std::lock_guard<std::mutex> lock(record->mutex); return record->error;
 }
-void MultiviewCommands::forget(VkCommandBuffer cmd) {
+MultiviewCommands::RecordingStorage MultiviewCommands::detach(VkCommandBuffer cmd, bool keep_storage) {
     std::shared_ptr<Recording> record;
-    { std::lock_guard<std::mutex> lock(mutex_); const auto found = recordings_.find(cmd);
-      if (found != recordings_.end()) { record = std::move(found->second); recordings_.erase(found); }
-      tracked_.store(uint32_t(recordings_.size()), std::memory_order_release); }
-    if (record) retire(record);
+    RecordingStorage storage;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto found = recordings_.find(cmd);
+        if (found != recordings_.end()) {
+            record = std::move(found->second);
+            recordings_.erase(found);
+            tracked_.store(uint32_t(recordings_.size()), std::memory_order_release);
+        }
+        const auto cached = storage_.find(cmd);
+        if (cached != storage_.end()) {
+            if (keep_storage) storage = std::move(cached->second);
+            storage_.erase(cached);
+        }
+    }
+    if (record) retire(record, keep_storage ? &storage : nullptr);
+    return storage;
 }
-void MultiviewCommands::forget_pool(VkDevice device, VkCommandPool pool) {
+
+void MultiviewCommands::save_storage(VkCommandBuffer cmd, RecordingStorage&& storage) {
+    // Called with mutex_ held. Dropping spare capacity leaves the recording valid.
+    if (!storage.pool || (!storage.actions.capacity() && !storage.state_actions.capacity())) return;
+    try {
+        storage_.insert_or_assign(cmd, std::move(storage));
+    } catch (const std::bad_alloc&) {}
+}
+
+void MultiviewCommands::forget(VkCommandBuffer cmd) {
+    detach(cmd, false);
+}
+
+void MultiviewCommands::reset(VkCommandBuffer cmd, bool release_resources) {
+    auto storage = detach(cmd, !release_resources);
+    if (release_resources) return;
     std::lock_guard<std::mutex> lock(mutex_);
-    for (auto it = recordings_.begin(); it != recordings_.end();)
-        if (it->second->device == device && it->second->pool == pool) { retire(it->second); it = recordings_.erase(it); } else ++it;
+    save_storage(cmd, std::move(storage));
+}
+
+void MultiviewCommands::forget_pool(VkDevice device, VkCommandPool pool, bool keep_storage) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto it = recordings_.begin(); it != recordings_.end();) {
+        if (it->second->device == device && it->second->pool == pool) {
+            RecordingStorage storage;
+            retire(it->second, keep_storage ? &storage : nullptr);
+            if (keep_storage) save_storage(it->first, std::move(storage));
+            it = recordings_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (!keep_storage) {
+        for (auto it = storage_.begin(); it != storage_.end();) {
+            if (it->second.device == device && it->second.pool == pool) it = storage_.erase(it);
+            else ++it;
+        }
+    }
     tracked_.store(uint32_t(recordings_.size()), std::memory_order_release);
 }
 void MultiviewCommands::forget_device(VkDevice device) {
@@ -1112,6 +1170,10 @@ void MultiviewCommands::forget_device(VkDevice device) {
         live_.erase(found);
     }
     for (auto it = recordings_.begin(); it != recordings_.end();) if (it->second->device == device) it = recordings_.erase(it); else ++it;
+    for (auto it = storage_.begin(); it != storage_.end();) {
+        if (it->second.device == device) it = storage_.erase(it);
+        else ++it;
+    }
     tracked_.store(uint32_t(recordings_.size()), std::memory_order_release);
 }
 bool MultiviewCommands::bind_descriptors(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipelineLayout layout,

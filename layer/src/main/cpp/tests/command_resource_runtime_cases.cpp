@@ -1,6 +1,7 @@
 #include "runtime/command_resources.h"
 #include "state/execution_state.h"
 #include "core/layer_module.h"
+#include "core/multiview_commands.h"
 #include <array>
 
 namespace {
@@ -123,9 +124,35 @@ void run_command_resource_runtime_regressions(void (*check)(bool,const char*)) {
             "command runtime reports deferred recording failure after successful native end");
     }
     CommandResources first(context[0]), second(context[1]);
+    auto& replay = vkfix::MultiviewCommands::get();
+    VkCommandBufferBeginInfo replay_begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    const auto track_state = [&](const Provider& p) {
+        check(replay.begin(p.device, p.command, pool_handle, replay_begin, true, {}) == VK_SUCCESS,
+            "start state recording on a provider-owned command buffer");
+        auto retained = std::make_shared<unsigned>(0);
+        const auto weak = std::weak_ptr<unsigned>(retained);
+        replay.capture(p.command, true, [&] {
+            return [state = std::move(retained)](VkCommandBuffer, uint32_t) {
+                ++*state;
+                return VK_SUCCESS;
+            };
+        });
+        return weak;
+    };
+    const auto first_state = track_state(providers[0]);
+    const auto second_state = track_state(providers[1]);
+    check(!first_state.expired() && !second_state.expired(), "replay state retains its captured references");
+    check(second.reset_pool(pool_handle, 0) == VK_SUCCESS && second_state.expired() && !first_state.expired(),
+        "recycling command-pool capacity releases old state without affecting another device");
+    const auto rerecorded_state = track_state(providers[1]);
+    replay.reset(providers[1].command, false);
+    check(rerecorded_state.expired(), "recycling a command buffer leaves only empty recording storage");
+    check(second.reset_pool(pool_handle, VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT) == VK_SUCCESS,
+        "a pool reset can release already parked recording storage");
+
     first.destroy_pool(pool_handle,&allocator);
     check(!state.command(providers[0].command) && state.command(providers[1].command) &&
-        observer[0]->frees == 1 && !providers[0].native_frees,
+        observer[0]->frees == 1 && !providers[0].native_frees && first_state.expired(),
         "command runtime pool destruction retires one device's commands without native double-free or cross-device loss");
     second.free(pool_handle,1,&providers[1].command);
     providers[1].fail_allocation = true;

@@ -32,7 +32,7 @@ public:
     VkResult reset_pool(VkCommandPool, VkCommandPoolResetFlags);
     void trim_pool(VkCommandPool, VkCommandPoolTrimFlags);
     void remember_pool(VkCommandPool, uint32_t);
-    void retire_pool(VkCommandPool, bool destroyed);
+    void retire_pool(VkCommandPool, bool destroyed, bool release_resources = false);
 private:
     void retired_buffers(uint32_t, const VkCommandBuffer*);
     CommandResourceDevice context_;
