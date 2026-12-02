@@ -44,8 +44,11 @@ public:
     template<class Factory> bool capture(VkCommandBuffer cmd, bool state, Factory&& factory, bool split = false, int query_delta = 0) {
         using F = std::remove_reference_t<Factory>;
         return capture_impl(cmd, state, const_cast<void*>(static_cast<const void*>(&factory)),
-            [](void* ptr, MultiviewDescriptorArena& arena, bool& single_layer) -> Replay {
-                if constexpr (std::is_invocable_v<F, bool&>) return (*static_cast<F*>(ptr))(single_layer);
+            [](void* ptr, MultiviewDescriptorArena& arena, bool& single_layer, VkDevice device) -> Replay {
+                if constexpr (std::is_invocable_v<F, VkDevice, bool&>)
+                    return (*static_cast<F*>(ptr))(device, single_layer);
+                else if constexpr (std::is_invocable_v<F, MultiviewDescriptorArena&, VkDevice>)
+                    return (*static_cast<F*>(ptr))(arena, device);
                 else if constexpr (std::is_invocable_v<F, MultiviewDescriptorArena&>) return (*static_cast<F*>(ptr))(arena);
                 else return (*static_cast<F*>(ptr))();
             }, split, query_delta);
@@ -63,7 +66,9 @@ public:
 private:
     struct Recording;
     std::shared_ptr<Recording> acquire(VkCommandBuffer);
-    bool capture_impl(VkCommandBuffer, bool, void*, Replay(*)(void*, MultiviewDescriptorArena&, bool&), bool split, int query_delta);
+
+    bool capture_impl(VkCommandBuffer, bool, void*, Replay(*)(void*, MultiviewDescriptorArena&, bool&, VkDevice),
+                      bool split, int query_delta);
     bool capture_query(VkCommandBuffer, VkQueryPool, uint32_t, VkQueryControlFlags, PFN_vkCmdBeginQuery, PFN_vkCmdEndQuery, bool);
     void retire(const std::shared_ptr<Recording>&);
     std::mutex mutex_;

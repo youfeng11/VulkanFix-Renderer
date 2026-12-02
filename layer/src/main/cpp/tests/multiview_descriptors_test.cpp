@@ -500,8 +500,8 @@ int main() {
         "work outside a multiview pass does not evaluate replay factories");
     std::array<uint32_t, 3> restored{};
     std::array<uint32_t, 2> partial{11, 22};
-    const bool first_state = commands.capture(primary, true, [&] {
-        factory_called = true;
+    const bool first_state = commands.capture(primary, true, [&](VkDevice owner, bool& single_layer) {
+        factory_called = owner == device && !single_layer;
         return [values = partial, &restored](VkCommandBuffer, uint32_t) {
             restored[0] = values[0]; restored[1] = values[1]; return VK_SUCCESS;
         };

@@ -870,7 +870,8 @@ bool MultiviewCommands::end_pass(VkCommandBuffer cmd) {
     record->alias_dependencies = false;
     active_.fetch_sub(1, std::memory_order_release); return true;
 }
-bool MultiviewCommands::capture_impl(VkCommandBuffer cmd, bool state, void* data, Replay(*factory)(void*, MultiviewDescriptorArena&, bool&), bool split, int query_delta) {
+bool MultiviewCommands::capture_impl(VkCommandBuffer cmd, bool state, void* data,
+    Replay(*factory)(void*, MultiviewDescriptorArena&, bool&, VkDevice), bool split, int query_delta) {
     if (replaying() || !(state ? tracked_ : active_).load(std::memory_order_acquire)) return false;
     auto record = acquire(cmd); if (!record) return false;
     std::lock_guard<std::mutex> lock(record->mutex);
@@ -879,10 +880,14 @@ bool MultiviewCommands::capture_impl(VkCommandBuffer cmd, bool state, void* data
     if (record->error != VK_SUCCESS) return capturing;
     try {
         bool single_layer = false;
-        Recording::Action action{state, factory(data, record->arena, single_layer), split, {}, query_delta};
+        Recording::Action action{state, factory(data, record->arena, single_layer, record->device), split, {}, query_delta};
         action.requires_single_layer = single_layer;
-        if (state) record->state_actions.push_back(action);
-        if (capturing) record->actions.push_back(std::move(action));
+        if (capturing) {
+            if (state) record->state_actions.push_back(action);
+            record->actions.push_back(std::move(action));
+        } else {
+            record->state_actions.push_back(std::move(action));
+        }
     }
     catch (const std::bad_alloc&) { record->fail(VK_ERROR_OUT_OF_HOST_MEMORY); }
     catch (const std::exception& failure) {
@@ -1112,12 +1117,21 @@ void MultiviewCommands::forget_device(VkDevice device) {
 bool MultiviewCommands::bind_descriptors(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipelineLayout layout,
     uint32_t first, uint32_t count, const VkDescriptorSet* sets, uint32_t dynamic_count, const uint32_t* offsets,
     PFN_vkCmdBindDescriptorSets callback) {
-    if (replaying() || !tracked_.load(std::memory_order_acquire)) return false;
-    auto recording = acquire(cmd); if (!recording) return false;
-    const auto device = recording->device;
-    return capture(cmd, true, [&](MultiviewDescriptorArena& arena) {
+    return capture(cmd, true, [&](MultiviewDescriptorArena& arena, VkDevice device) -> Replay {
         auto owned = MultiviewPipelineLayouts::get().acquire(device, layout);
         if (!owned || !callback) throw std::runtime_error("missing multiview binding layout");
+        if (count == 1 && !dynamic_count) {
+            return [owned = std::move(owned), set = sets[0], device, point, first, callback,
+                    arena = &arena](VkCommandBuffer target, uint32_t view) {
+                const auto native = owned->native();
+                if (!native) return VK_ERROR_FEATURE_NOT_PRESENT;
+                VkDescriptorSet selected{};
+                const auto status = arena->select_all(device, set, view, selected, !replaying_multiview());
+                if (status != VK_SUCCESS) return status;
+                callback(target, point, native, first, 1, &selected, 0, nullptr);
+                return VK_SUCCESS;
+            };
+        }
         std::vector<VkDescriptorSet> source;
         std::vector<uint32_t> dynamic;
         if (count) source.assign(sets, sets + count);
@@ -1137,10 +1151,8 @@ bool MultiviewCommands::bind_descriptors(VkCommandBuffer cmd, VkPipelineBindPoin
 }
 bool MultiviewCommands::push_constants(VkCommandBuffer cmd, VkPipelineLayout layout, VkShaderStageFlags stages,
     uint32_t offset, uint32_t size, const void* data, PFN_vkCmdPushConstants callback) {
-    if (replaying() || !tracked_.load(std::memory_order_acquire)) return false;
-    auto recording = acquire(cmd); if (!recording) return false;
-    return capture(cmd, true, [&] {
-        auto owned = MultiviewPipelineLayouts::get().acquire(recording->device, layout);
+    return capture(cmd, true, [&](MultiviewDescriptorArena&, VkDevice device) {
+        auto owned = MultiviewPipelineLayouts::get().acquire(device, layout);
         if (!owned || !callback) throw std::runtime_error("missing multiview push-constant layout");
         std::vector<uint8_t> bytes(size);
         if (size) std::memcpy(bytes.data(), data, size);

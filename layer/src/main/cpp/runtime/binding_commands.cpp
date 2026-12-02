@@ -17,9 +17,9 @@ void BindingCommands::bind_pipeline(
     VkPipeline pipeline,
     PFN_vkCmdBindPipeline replay
 ) {
-    if (vkfix::MultiviewCommands::get().capture(commandBuffer, true, [&](bool& single_layer) {
+    if (vkfix::MultiviewCommands::get().capture(commandBuffer, true, [&](VkDevice device, bool& single_layer) {
         auto variants = pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS ?
-            vkfix::MultiviewPipelines::get().acquire(context_.device_for_command(context_.owner,commandBuffer), pipeline) : nullptr;
+            vkfix::MultiviewPipelines::get().acquire(device, pipeline) : nullptr;
         single_layer = variants && variants->requires_single_layer();
         return [variants = std::move(variants), pipelineBindPoint, pipeline, replay](VkCommandBuffer cmd, uint32_t view) {
             auto selected = pipeline;
