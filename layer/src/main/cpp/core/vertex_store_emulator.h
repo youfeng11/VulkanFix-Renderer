@@ -3,6 +3,11 @@
 #include <memory>
 #include <vector>
 
+namespace vkfix {
+class MultiviewPassResources;
+namespace backend { struct DeviceDispatchTable; }
+}
+
 // Compute/replay fallback for devices without native vertex storage support.
 class VertexStoreEmulator {
   public:
@@ -75,7 +80,9 @@ class VertexStoreEmulator {
     const VkRenderingInfo *begin_rendering(VkCommandBuffer, const VkRenderingInfo *, bool depth_stencil_resolve_supported);
     bool end_rendering(VkCommandBuffer);
     VkRenderPass begin_legacy_rendering(VkCommandBuffer, const VkRenderPassBeginInfo*, VkSubpassContents,
-                                        bool native_render_pass2 = false, bool resolved_framebuffer = false);
+                                        bool native_render_pass2, bool resolved_framebuffer,
+                                        const vkfix::backend::DeviceDispatchTable&,
+                                        std::shared_ptr<vkfix::MultiviewPassResources>);
     bool end_legacy_rendering(VkCommandBuffer, const VkSubpassEndInfo* = nullptr);
     void occlusion_query_pool(VkDevice, VkQueryPool, uint32_t count);
     bool segmented_occlusion(VkCommandBuffer, VkQueryPool, uint32_t query, bool begin, VkQueryControlFlags flags = 0);

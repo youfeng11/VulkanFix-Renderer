@@ -22,7 +22,7 @@ struct Provider {
     vkfix::policy::ImageCommandPolicy policy;
     bool valid = true, fail_native = false, handle_create2 = false, handle_dynamic = false, handle_pass2 = false;
     int metadata_error = 0;
-    unsigned created = 0, created2 = 0, destroyed = 0, framebuffers = 0, framebuffer_destroys = 0, devices = 0, backends = 0;
+    unsigned created = 0, created2 = 0, destroyed = 0, framebuffers = 0, framebuffer_destroys = 0, devices = 0, backends = 0, policies = 0;
     VkImageLayout layout{};
     bool group_chain = false;
     std::vector<std::string> events;
@@ -32,7 +32,7 @@ template<unsigned N> Provider& provider(VkDevice device) { auto& p = providers[N
 template<unsigned N> Provider& command_provider(VkCommandBuffer command) { auto& p = providers[N]; p.valid &= p.command == command; return p; }
 VkDevice device(void* owner, VkCommandBuffer command) { auto& p = *static_cast<Provider*>(owner); p.valid &= command == p.command; ++p.devices; return p.device; }
 const vkfix::backend::DeviceDispatchTable* backend(void* owner, VkDevice device) { auto& p = *static_cast<Provider*>(owner); p.valid &= device == p.device; ++p.backends; return p.native; }
-vkfix::policy::ImageCommandPolicy policy(void* owner, VkDevice device) { auto& p = *static_cast<Provider*>(owner); p.valid &= device == p.device; return p.policy; }
+vkfix::policy::ImageCommandPolicy policy(void* owner, VkDevice device) { auto& p = *static_cast<Provider*>(owner); p.valid &= device == p.device; ++p.policies; return p.policy; }
 template<unsigned N> VKAPI_ATTR VkResult VKAPI_CALL create(VkDevice device, const VkRenderPassCreateInfo* info, const VkAllocationCallbacks* allocator, VkRenderPass* pass) {
     auto& p = provider<N>(device); ++p.created; p.valid &= allocator == p.allocator && info->attachmentCount == 1 && info->subpassCount == 1;
     p.layout = info->pAttachments[0].initialLayout; *pass = pass_handle; return p.fail_native ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_SUCCESS;
@@ -182,6 +182,13 @@ void run_rendering_runtime_regressions(void (*check)(bool,const char*)) {
         p.events.clear(); commands.begin_pass(p.command,&begin_info,VK_SUBPASS_CONTENTS_INLINE); commands.next_subpass(p.command,VK_SUBPASS_CONTENTS_INLINE); commands.end_pass(p.command);
         check(p.group_chain == bool(i) && begin_info.pNext == &group && group.deviceMask == 1 && p.events == std::vector<std::string>{"track:begin","native:begin1","track:end","native:next1","track:end","native:end1"},
             "rendering runtime lowers singleton begin chains on owned storage and preserves legacy tracking order");
+        const auto group_policy_calls = p.policies;
+        begin_info.pNext = nullptr;
+        p.events.clear(); commands.begin_pass(p.command,&begin_info,VK_SUBPASS_CONTENTS_INLINE); commands.end_pass(p.command);
+        check(p.policies == group_policy_calls && !p.group_chain &&
+              p.events == std::vector<std::string>{"track:begin","native:begin1","track:end","native:end1"},
+            "rendering runtime skips device-group policy lookup for an ordinary render pass");
+        begin_info.pNext = &group;
         VkSubpassBeginInfo subpass_begin{VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO}; VkSubpassEndInfo subpass_end{VK_STRUCTURE_TYPE_SUBPASS_END_INFO};
         native[i].CmdBeginRenderPass2 = nullptr; native[i].CmdNextSubpass2 = nullptr; native[i].CmdEndRenderPass2 = nullptr;
         p.events.clear(); commands.begin_pass2(p.command,&begin_info,&subpass_begin); commands.next_subpass2(p.command,&subpass_begin,&subpass_end); commands.end_pass2(p.command,&subpass_end);

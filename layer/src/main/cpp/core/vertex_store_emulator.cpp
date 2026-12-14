@@ -2941,7 +2941,8 @@ bool VertexStoreEmulator::end_legacy_rendering(VkCommandBuffer cmd, const VkSubp
     return true;
 }
 VkRenderPass VertexStoreEmulator::begin_legacy_rendering(VkCommandBuffer cmd,
-    const VkRenderPassBeginInfo* info, VkSubpassContents contents, bool native_render_pass2, bool resolved_framebuffer) {
+    const VkRenderPassBeginInfo* info, VkSubpassContents contents, bool native_render_pass2, bool resolved_framebuffer,
+    const vkfix::backend::DeviceDispatchTable& dt, std::shared_ptr<vkfix::MultiviewPassResources> native_pass) {
     if (!impl->active.load(std::memory_order_acquire))
         return VK_NULL_HANDLE;
     std::lock_guard<std::recursive_mutex> lock(impl->mutex);
@@ -2956,13 +2957,13 @@ VkRenderPass VertexStoreEmulator::begin_legacy_rendering(VkCommandBuffer cmd,
     if (!info || info->pNext || contents != VK_SUBPASS_CONTENTS_INLINE ||
         !c->primary || !c->compute_queue)
         return VK_NULL_HANDLE;
-    const auto& dt = LayerManager::get().get_dispatch_table(c->device);
     if (native_render_pass2 ? !dt.CmdBeginRenderPass2 || !dt.CmdEndRenderPass2 :
                               !dt.CmdBeginRenderPass || !dt.CmdEndRenderPass)
         return VK_NULL_HANDLE;
     auto pass = vkfix::ScopedVertexStorePass::acquire(c->device, info->renderPass);
     const bool private_framebuffer_storable = bool(pass);
-    if (!pass) pass = vkfix::MultiviewRenderPasses::get().acquire(c->device, info->renderPass);
+    if (!pass) pass = native_pass ? std::move(native_pass) :
+        vkfix::MultiviewRenderPasses::get().acquire(c->device, info->renderPass);
     const bool restore_after_resume = pass && pass->native_view_mask();
     vkfix::MultiviewPassResources::VertexStorePasses variants{};
     const auto routes = LayerManager::get().get_device_spirv_extensions(c->device);

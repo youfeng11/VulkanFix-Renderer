@@ -97,7 +97,8 @@ VkResult CommandResources::begin(
     const auto* input = pBeginInfo;
     auto& vertex_store = VertexStoreEmulator::get();
     const bool vertex_stores = vertex_store.enabled(device);
-    const auto* inheritance = vertex_stores && vertex_store.secondary_command_buffer(commandBuffer) &&
+    const bool vertex_store_secondary = vertex_stores && vertex_store.secondary_command_buffer(commandBuffer);
+    const auto* inheritance = vertex_store_secondary &&
         (pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) ?
         pBeginInfo->pInheritanceInfo : nullptr;
     const VkCommandBufferInheritanceRenderingInfo* dynamic = nullptr;
@@ -139,9 +140,16 @@ VkResult CommandResources::begin(
         if (owner) pool = owner->pool;
     }
     if (track_replay) {
+        auto callbacks = context_.replay;
+        callbacks.vertex_store_replay = vertex_stores;
+        callbacks.vertex_store_secondary = vertex_store_secondary;
+        if (vertex_stores)
+            callbacks.conditional_active = [](VkCommandBuffer command) {
+                return VertexStoreEmulator::get().conditional_active(command);
+            };
         const auto status = vkfix::MultiviewCommands::get().begin(device, commandBuffer, pool, *begin,
             (context_.shader_routes & vkfix::NativeInputAttachmentAspects) != 0,
-            context_.replay, dynamic_secondary);
+            callbacks, dynamic_secondary);
         if (status != VK_SUCCESS) return status;
     }
     VkCommandBufferBeginInfo replay_begin{};

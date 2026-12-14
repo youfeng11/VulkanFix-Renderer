@@ -3,7 +3,6 @@
 #include "multiview_pipeline_layouts.h"
 #include "layout_compat.h"
 #include "volume_attachment.h"
-#include "vertex_store_emulator.h"
 #include <algorithm>
 #include <array>
 #include <stdexcept>
@@ -644,7 +643,7 @@ struct MultiviewCommands::Recording {
                 auto* staged = prepare_depth_staging(views, chunk, view, transient, single_layer);
                 if (error != VK_SUCCESS) break;
                 if (staged) staged_indices.push_back(staged->index);
-                const bool storable = VertexStoreEmulator::get().enabled(device) &&
+                const bool storable = callbacks.vertex_store_replay &&
                     std::all_of(chunk.original_attachments.begin(), chunk.original_attachments.end(), [&](uint32_t index) {
                         const auto& attachment = views.at(index);
                         return attachment && attachment->image();
@@ -777,7 +776,7 @@ VkResult MultiviewCommands::begin(VkDevice device, VkCommandBuffer cmd, VkComman
         } else if ((info.flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) && info.pInheritanceInfo) {
             record->pass = MultiviewRenderPasses::get().acquire(device, info.pInheritanceInfo->renderPass);
             if (record->pass && (record->pass->emulated() ||
-                (VertexStoreEmulator::get().enabled(device) && record->pass->supports_secondary_replay()))) {
+                (callbacks.vertex_store_replay && record->pass->supports_secondary_replay()))) {
                 record->inherited = record->scope = true; record->subpass = info.pInheritanceInfo->subpass;
                 for (auto node = static_cast<const VkBaseInStructure*>(info.pInheritanceInfo->pNext); node; node = node->pNext)
                     if (node->sType != VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT)
@@ -797,8 +796,7 @@ bool MultiviewCommands::begin_dynamic_secondary(VkCommandBuffer cmd, const VkRen
     if (replaying() || info.flags != VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT ||
         info.viewMask || info.pNext) return false;
     auto record = acquire(cmd);
-    auto& vertex_store = VertexStoreEmulator::get();
-    if (!record || !vertex_store.enabled(record->device) || vertex_store.secondary_command_buffer(cmd)) return false;
+    if (!record || !record->callbacks.vertex_store_replay || record->callbacks.vertex_store_secondary) return false;
     std::lock_guard<std::mutex> lock(record->mutex);
     if (!record->alive || record->scope || record->dynamic_secondary) return false;
     record->dynamic_secondary = true;
@@ -815,15 +813,19 @@ void MultiviewCommands::end_dynamic_secondary(VkCommandBuffer cmd) {
         active_.fetch_sub(1, std::memory_order_release);
     }
 }
-bool MultiviewCommands::begin_pass(VkCommandBuffer cmd, const VkRenderPassBeginInfo* info, VkSubpassContents contents) {
+bool MultiviewCommands::begin_pass(VkCommandBuffer cmd, const VkRenderPassBeginInfo* info, VkSubpassContents contents,
+    std::shared_ptr<MultiviewPassResources>* native_pass) {
     if (replaying() || !info) return false;
     auto record = acquire(cmd); if (!record) return false;
     auto pass = MultiviewRenderPasses::get().acquire(record->device, info->renderPass);
     const bool secondary = contents == VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS ||
                            contents == VK_SUBPASS_CONTENTS_INLINE_AND_SECONDARY_COMMAND_BUFFERS_KHR;
     if (!pass || (!pass->emulated() &&
-        !(secondary && VertexStoreEmulator::get().enabled(record->device) && pass->supports_secondary_replay())))
+        !(secondary && record->callbacks.vertex_store_replay && pass->supports_secondary_replay()))) {
+        if (native_pass && record->callbacks.vertex_store_replay)
+            *native_pass = std::move(pass);
         return false;
+    }
     std::lock_guard<std::mutex> lock(record->mutex);
     if (!record->scope) { record->scope = true; active_.fetch_add(1, std::memory_order_release); }
     record->pass = std::move(pass); record->subpass = 0; record->area = info->renderArea; record->actions.clear();
@@ -943,7 +945,6 @@ bool MultiviewCommands::execute(VkCommandBuffer cmd, uint32_t count, const VkCom
         dynamic = parent->dynamic_secondary;
         conditional = capturing && parent->conditional_open;
     }
-    conditional |= VertexStoreEmulator::get().conditional_active(cmd);
     if (!capturing && !dynamic) {
         // A captured secondary has no native draws. A parent that cannot
         // replay it must report a recording error instead of executing it empty.
@@ -960,6 +961,8 @@ bool MultiviewCommands::execute(VkCommandBuffer cmd, uint32_t count, const VkCom
         }
         return false;
     }
+    if (parent->callbacks.conditional_active)
+        conditional |= parent->callbacks.conditional_active(cmd);
     try {
         std::vector<Recording::Action> expanded;
         for (uint32_t i = 0; i < count; ++i) {
@@ -1182,16 +1185,24 @@ bool MultiviewCommands::bind_descriptors(VkCommandBuffer cmd, VkPipelineBindPoin
     return capture(cmd, true, [&](MultiviewDescriptorArena& arena, VkDevice device) -> Replay {
         auto owned = MultiviewPipelineLayouts::get().acquire(device, layout);
         if (!owned || !callback) throw std::runtime_error("missing multiview binding layout");
-        if (count == 1 && !dynamic_count) {
-            return [owned = std::move(owned), set = sets[0], device, point, first, callback,
-                    arena = &arena](VkCommandBuffer target, uint32_t view) {
+        if (count == 1 && dynamic_count <= 1) {
+            auto bind = [owned = std::move(owned), set = sets[0], device, point, first, callback,
+                         arena = &arena](VkCommandBuffer target, uint32_t view,
+                                         uint32_t offset_count, const uint32_t* dynamic_offsets) {
                 const auto native = owned->native();
                 if (!native) return VK_ERROR_FEATURE_NOT_PRESENT;
                 VkDescriptorSet selected{};
                 const auto status = arena->select_all(device, set, view, selected, !replaying_multiview());
                 if (status != VK_SUCCESS) return status;
-                callback(target, point, native, first, 1, &selected, 0, nullptr);
+                callback(target, point, native, first, 1, &selected, offset_count, dynamic_offsets);
                 return VK_SUCCESS;
+            };
+            if (!dynamic_count)
+                return [bind = std::move(bind)](VkCommandBuffer target, uint32_t view) {
+                    return bind(target, view, 0, nullptr);
+                };
+            return [bind = std::move(bind), offset = offsets[0]](VkCommandBuffer target, uint32_t view) {
+                return bind(target, view, 1, &offset);
             };
         }
         std::vector<VkDescriptorSet> source;

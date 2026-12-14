@@ -6,6 +6,7 @@
 #include "imageless_framebuffer_manager.h"
 #include "core/singleton_device_group.h"
 #include "core/input_pnext_copy.h"
+#include "core/vk_pnext.h"
 #include <new>
 #include <stdexcept>
 
@@ -71,7 +72,8 @@ void RenderingCommands::begin_pass(
     VkSubpassContents contents
 ) {
     TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
-    if (vkfix::MultiviewCommands::get().begin_pass(commandBuffer, pRenderPassBegin, contents)) return;
+    std::shared_ptr<vkfix::MultiviewPassResources> native_pass;
+    if (vkfix::MultiviewCommands::get().begin_pass(commandBuffer, pRenderPassBegin, contents, &native_pass)) return;
     VkDevice device = context_.device_for_command(context_.owner,commandBuffer);
     const auto& dt = *context_.backend_for_device(context_.owner,device);
 
@@ -88,7 +90,8 @@ void RenderingCommands::begin_pass(
     }
 
     VkRenderPassBeginInfo native_begin{}; vkfix::SingletonRenderPassBeginChain group_chain;
-    if (begin && !(context_.policy_for_device(context_.owner,device).native_routes & vkfix::NativeDeviceGroup)) {
+    if (begin && vku::has_pnext(begin->pNext, VK_STRUCTURE_TYPE_DEVICE_GROUP_RENDER_PASS_BEGIN_INFO) &&
+        !(context_.policy_for_device(context_.owner,device).native_routes & vkfix::NativeDeviceGroup)) {
         const auto status = vkfix::lower_singleton_group(*begin,native_begin,group_chain);
         if (status != VK_SUCCESS) { LOGE("vkCmdBeginRenderPass: device-group input lowering failed (%d)",status); return; }
         begin = &native_begin;
@@ -96,7 +99,7 @@ void RenderingCommands::begin_pass(
     if (dt.CmdBeginRenderPass) {
         VkRenderPassBeginInfo variant{};
         if (const auto pass = VertexStoreEmulator::get().begin_legacy_rendering(commandBuffer, begin, contents, false,
-                imageless == ImagelessFramebufferManager::ResolveResult::Resolved)) {
+                imageless == ImagelessFramebufferManager::ResolveResult::Resolved, dt, std::move(native_pass))) {
             variant = *begin;
             variant.renderPass = pass;
             begin = &variant;
@@ -142,8 +145,9 @@ void RenderingCommands::begin_pass2(
     const VkSubpassBeginInfo* pSubpassBeginInfo
 ) {
     TBDRBarrierOptimizer::get().on_cmd_action(commandBuffer);
+    std::shared_ptr<vkfix::MultiviewPassResources> native_pass;
     if (vkfix::MultiviewCommands::get().begin_pass(commandBuffer, pRenderPassBegin,
-        pSubpassBeginInfo ? pSubpassBeginInfo->contents : VK_SUBPASS_CONTENTS_INLINE)) {
+        pSubpassBeginInfo ? pSubpassBeginInfo->contents : VK_SUBPASS_CONTENTS_INLINE, &native_pass)) {
         if (pSubpassBeginInfo && pSubpassBeginInfo->pNext) vkfix::MultiviewCommands::get().unsupported(commandBuffer);
         return;
     }
@@ -161,7 +165,8 @@ void RenderingCommands::begin_pass2(
 
     const auto device = context_.device_for_command(context_.owner,commandBuffer);
     VkRenderPassBeginInfo native_begin{}; vkfix::SingletonRenderPassBeginChain group_chain;
-    if (begin && !(context_.policy_for_device(context_.owner,device).native_routes & vkfix::NativeDeviceGroup)) {
+    if (begin && vku::has_pnext(begin->pNext, VK_STRUCTURE_TYPE_DEVICE_GROUP_RENDER_PASS_BEGIN_INFO) &&
+        !(context_.policy_for_device(context_.owner,device).native_routes & vkfix::NativeDeviceGroup)) {
         const auto status = vkfix::lower_singleton_group(*begin,native_begin,group_chain);
         if (status != VK_SUCCESS) { LOGE("vkCmdBeginRenderPass2: device-group input lowering failed (%d)",status); return; }
         begin = &native_begin;
@@ -175,7 +180,7 @@ void RenderingCommands::begin_pass2(
         if (const auto pass = vertex_store.begin_legacy_rendering(commandBuffer,
                 pSubpassBeginInfo && pSubpassBeginInfo->pNext ? nullptr : begin,
                 contents, native->CmdBeginRenderPass2 != nullptr,
-                imageless == ImagelessFramebufferManager::ResolveResult::Resolved)) {
+                imageless == ImagelessFramebufferManager::ResolveResult::Resolved, *native, std::move(native_pass))) {
             variant = *begin;
             variant.renderPass = pass;
             begin = &variant;

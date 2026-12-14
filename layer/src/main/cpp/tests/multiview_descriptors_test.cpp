@@ -564,6 +564,30 @@ int main() {
     check(commands.error(primary) == VK_ERROR_FEATURE_NOT_PRESENT && physical_begins == began_before_error,
         "unsupported lowering is returned as recording error without native work");
 
+    MultiviewCommands::Callbacks vertex_callbacks{begin_pass, end_pass};
+    vertex_callbacks.vertex_store_replay = true;
+    vertex_callbacks.conditional_active = [](VkCommandBuffer) { return true; };
+    VkRenderingInfo secondary_rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    secondary_rendering.flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+    VkCommandBufferInheritanceInfo dynamic_inheritance{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
+    VkCommandBufferBeginInfo child_begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    child_begin.flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+    child_begin.pInheritanceInfo = &dynamic_inheritance;
+    const VkCommandBufferInheritanceConditionalRenderingInfoEXT inherit_predicate{
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT, nullptr, VK_TRUE};
+    for (bool inherited_predicate : {false, true}) {
+        dynamic_inheritance.pNext = inherited_predicate ? &inherit_predicate : nullptr;
+        const auto child_status = commands.begin(device, secondary, command_pool, child_begin, true, {}, true);
+        const auto parent_status = commands.begin(device, primary, command_pool, cbi, true, vertex_callbacks);
+        const bool began = commands.begin_dynamic_secondary(primary, secondary_rendering);
+        const bool handled = commands.execute(primary, 1, &secondary);
+        commands.end_dynamic_secondary(primary);
+        check(child_status == VK_SUCCESS && parent_status == VK_SUCCESS && began && handled &&
+              commands.error(primary) == (inherited_predicate ? VK_SUCCESS : VK_ERROR_FEATURE_NOT_PRESENT),
+            "dynamic secondary replay requires inheritance of an active native condition");
+    }
+    commands.forget(secondary);
+
     // Core multiview self dependencies with multiple views must be VIEW_LOCAL.
     // The implementation may conservatively strengthen these to global sync.
     VkSubpassDependency dependency{0, 0, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,

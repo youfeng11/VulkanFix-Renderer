@@ -20,6 +20,9 @@ public:
         PFN_vkCmdBeginRenderPass2 begin2 = nullptr;
         PFN_vkCmdEndRenderPass2 end2 = nullptr;
         PFN_vkCmdCopyImage copy_image = nullptr;
+        bool vertex_store_replay = false;
+        bool vertex_store_secondary = false;
+        bool (*conditional_active)(VkCommandBuffer) = nullptr;
     };
     static MultiviewCommands& get();
     static bool replaying();
@@ -29,7 +32,8 @@ public:
                    bool native_aspects, Callbacks, bool dynamic_inheritance = false);
     bool begin_dynamic_secondary(VkCommandBuffer, const VkRenderingInfo&);
     void end_dynamic_secondary(VkCommandBuffer);
-    bool begin_pass(VkCommandBuffer, const VkRenderPassBeginInfo*, VkSubpassContents);
+    bool begin_pass(VkCommandBuffer, const VkRenderPassBeginInfo*, VkSubpassContents,
+                    std::shared_ptr<MultiviewPassResources>* native_pass = nullptr);
     bool next_subpass(VkCommandBuffer, VkSubpassContents);
     bool end_pass(VkCommandBuffer);
     bool execute(VkCommandBuffer, uint32_t, const VkCommandBuffer*, const Replay& after_secondary = {});
