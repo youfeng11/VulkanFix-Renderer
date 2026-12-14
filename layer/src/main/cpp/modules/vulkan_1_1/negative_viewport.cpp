@@ -3,10 +3,12 @@
 #include "core/input_pnext_copy.h"
 #include "core/discard_state_repair.h"
 #include "layer_manager.h"
+#include "runtime/pipeline_cache_manager.h"
 #include "shader/viewport_pipeline.h"
 #include "shader_module_cache.h"
 #include "vk_common.h"
 
+#include <array>
 #include <cstring>
 #include <vector>
 
@@ -166,7 +168,7 @@ void NegativeViewportModule::on_modify_pipeline_create_info(
 
 void NegativeViewportModule::on_post_create_graphics_pipelines(
     VkDevice device, uint32_t count, const VkGraphicsPipelineCreateInfo *pCreateInfos,
-    const VkPipeline *pPipelines) {
+    const VkPipeline *pPipelines, VkPipelineCache cache) {
     if (!pCreateInfos) return;
     for (uint32_t i = 0; i < count; ++i) {
         Pending pending{};
@@ -210,12 +212,13 @@ void NegativeViewportModule::on_post_create_graphics_pipelines(
                 ci.pStages = stages;
                 VkPipeline variant = VK_NULL_HANDLE;
                 const VkResult variant_result =
-                    create(device, VK_NULL_HANDLE, 1, &ci, nullptr, &variant);
+                    create(device, cache, 1, &ci, nullptr, &variant);
                 if (variant_result != VK_SUCCESS)
                     LOGW("NegativeViewport: dynamic variant creation failed (%d)",
                          int(variant_result));
                 free(stages);
                 if (variant_result == VK_SUCCESS && variant) {
+                    PipelineCacheManager::get().on_pipelines_created(device, cache, 1);
                     try {
                         std::lock_guard lock(m_mutex);
                         m_devices.at(device).variants.emplace(pPipelines[i], Variant{
@@ -285,32 +288,38 @@ bool NegativeViewportModule::on_cmd_set_viewport(VkCommandBuffer commandBuffer,
 
 bool NegativeViewportModule::apply_viewports(VkCommandBuffer commandBuffer, uint32_t firstViewport, uint32_t count,
                                             const VkViewport* pViewports, PFN_vkCmdSetViewportWithCount counted) {
-    VkDevice device = LayerManager::get().get_device_for_cmd(commandBuffer);
-    if (!is_device_emulating(device) || !pViewports) return false;
-    std::vector<VkViewport> adjusted(pViewports, pViewports + count);
-    for (auto& viewport : adjusted) viewport = vkfix::runtime::positive_height_viewport(viewport);
+    if (!pViewports) return false;
+    const auto device = LayerManager::get().get_device_for_cmd(commandBuffer);
     {
         std::lock_guard lock(m_mutex);
+        const auto owner = m_devices.find(device);
+        if (owner == m_devices.end()) return false;
         const auto record = m_recordings.find(commandBuffer);
         if (record != m_recordings.end() && record->second.pipeline) {
-            const auto owner = m_devices.find(device);
-            if (owner == m_devices.end()) return false;
             const auto found = owner->second.variants.find(record->second.pipeline);
             if (found != owner->second.variants.end() && found->second.uses_index &&
                 found->second.constant_index == UINT32_MAX &&
                 record->second.would_mix(firstViewport, count, pViewports, counted != nullptr)) {
-                if (counted) record->second.flipped.clear();
+                if (counted) record->second.clear_viewports();
                 return false;
             }
         }
     }
+    std::array<VkViewport, 4> inline_viewports;
+    std::vector<VkViewport> overflow;
+    auto* adjusted = inline_viewports.data();
+    if (count > inline_viewports.size()) {
+        overflow.resize(count);
+        adjusted = overflow.data();
+    }
+    for (uint32_t i = 0; i < count; ++i) adjusted[i] = vkfix::runtime::positive_height_viewport(pViewports[i]);
     if (counted) {
-        counted(commandBuffer, count, adjusted.data());
+        counted(commandBuffer, count, adjusted);
     } else {
         const auto real = LayerManager::get().get_dispatch_table(device).CmdSetViewport;
         if (!real) return false;
-        real(commandBuffer, firstViewport, count, adjusted.data());
-        vkfix::DiscardStateRepair::get().viewport(device, commandBuffer, firstViewport, count, adjusted.data());
+        real(commandBuffer, firstViewport, count, adjusted);
+        vkfix::DiscardStateRepair::get().viewport(device, commandBuffer, firstViewport, count, adjusted);
     }
     std::lock_guard<std::mutex> lock(m_mutex);
     auto& record = m_recordings[commandBuffer];
@@ -321,10 +330,10 @@ bool NegativeViewportModule::apply_viewports(VkCommandBuffer commandBuffer, uint
 
 bool NegativeViewportModule::bind_variant(VkCommandBuffer commandBuffer, VkDevice &device,
                                            VkPipeline &original, VkPipeline &variant) {
-    device = LayerManager::get().get_device_for_cmd(commandBuffer);
     std::lock_guard<std::mutex> lock(m_mutex);
     const auto record = m_recordings.find(commandBuffer);
-    if (record == m_recordings.end() || record->second.device != device) return false;
+    if (record == m_recordings.end() || !record->second.flipped_count) return false;
+    device = record->second.device;
     original = record->second.pipeline;
     const auto owner = m_devices.find(device);
     if (owner == m_devices.end()) return false;

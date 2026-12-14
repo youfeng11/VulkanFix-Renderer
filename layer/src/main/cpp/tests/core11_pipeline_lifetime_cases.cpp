@@ -14,6 +14,7 @@ bool recording_lookup = true;
 bool reject_shader = false;
 NegativeViewportModule* viewport_observer{};
 unsigned private_chains_checked{};
+VkPipelineCache last_graphics_cache{};
 unsigned active_variant_creates{}, active_variant_destroys{}, retired_variant_destroys{};
 using Key = vkfix::DeviceObjectKey;
 struct Less {
@@ -107,8 +108,9 @@ VkResult VKAPI_CALL compute(VkDevice device, VkPipelineCache, uint32_t count,
     }
     return VK_SUCCESS;
 }
-VkResult VKAPI_CALL graphics(VkDevice device, VkPipelineCache, uint32_t count,
+VkResult VKAPI_CALL graphics(VkDevice device, VkPipelineCache cache, uint32_t count,
     const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks*, VkPipeline* out) {
+    last_graphics_cache = cache;
     if (viewport_observer && viewport_observer->is_device_emulating(device)) ++active_variant_creates;
     for (uint32_t i = 0; i < count; ++i) {
         auto* flags = static_cast<const VkPipelineCreateFlags2CreateInfo*>(infos[i].pNext);
@@ -285,7 +287,9 @@ void run_core11_pipeline_regressions(void (*check)(bool, const char*)) {
         flags.flags = VK_PIPELINE_CREATE_2_DERIVATIVE_BIT | VK_PIPELINE_CREATE_2_DISABLE_OPTIMIZATION_BIT;
         flags.pNext = &report; graphics_info.pNext = &flags;
         graphics_info.basePipelineHandle = graphics_pipeline;
-        viewport_state->on_post_create_graphics_pipelines(device, 1, &graphics_info, &graphics_pipeline);
+        const auto graphics_cache = (VkPipelineCache)uint64_t(0x820 + i);
+        viewport_state->on_post_create_graphics_pipelines(device, 1, &graphics_info, &graphics_pipeline, graphics_cache);
+        check(last_graphics_cache == graphics_cache, "private viewport compilation shares the caller's active cache");
         check(private_chains_checked == i+1 && feedback.duration == 12345 &&
               graphics_info.pNext == &flags && flags.pNext == &report && report.pNext == &tail &&
               (flags.flags & VK_PIPELINE_CREATE_2_DERIVATIVE_BIT) && graphics_info.basePipelineHandle == graphics_pipeline,

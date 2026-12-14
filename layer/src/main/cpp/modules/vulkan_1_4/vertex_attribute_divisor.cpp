@@ -547,7 +547,8 @@ void VertexAttributeDivisorModule::on_post_create_graphics_pipelines(
     VkDevice device,
     uint32_t count,
     const VkGraphicsPipelineCreateInfo* pCreateInfos,
-    const VkPipeline* pPipelines
+    const VkPipeline* pPipelines,
+    VkPipelineCache
 ) {
     if (!pCreateInfos || count == 0) return;
 

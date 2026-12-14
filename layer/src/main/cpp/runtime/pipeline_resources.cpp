@@ -108,7 +108,7 @@ VkResult PipelineResources::create_graphics(
     // every pending divisor record, including failures and early-return slots.
     if (context_.observers) for (const auto &mod : *context_.observers) {
         if (mod->is_enabled())
-            mod->on_post_create_graphics_pipelines(device, createInfoCount, modInfos, pPipelines);
+            mod->on_post_create_graphics_pipelines(device, createInfoCount, modInfos, pPipelines, effectiveCache);
     }
     if (res == VK_SUCCESS && pPipelines) {
         PipelineCacheManager::get().on_pipelines_created(device, effectiveCache, createInfoCount);

@@ -100,7 +100,8 @@ public:
         VkDevice device,
         uint32_t count,
         const VkGraphicsPipelineCreateInfo* pCreateInfos,
-        const VkPipeline* pPipelines) {}
+        const VkPipeline* pPipelines,
+        VkPipelineCache cache) {}
 
     virtual void on_modify_compute_pipeline_create_info(VkDevice, VkComputePipelineCreateInfo&) {}
     virtual void on_post_create_compute_pipelines(

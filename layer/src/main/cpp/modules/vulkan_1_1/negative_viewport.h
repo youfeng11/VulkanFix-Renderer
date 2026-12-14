@@ -27,7 +27,7 @@ public:
     void on_post_create_graphics_pipelines(
         VkDevice device, uint32_t count,
         const VkGraphicsPipelineCreateInfo* pCreateInfos,
-        const VkPipeline* pPipelines) override;
+        const VkPipeline* pPipelines, VkPipelineCache cache) override;
     void on_destroy_pipeline(VkDevice device, VkPipeline pipeline) override;
     void forget_recording(VkCommandBuffer commandBuffer);
     void on_begin_command_buffer(VkCommandBuffer commandBuffer,

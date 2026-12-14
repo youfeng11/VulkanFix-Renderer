@@ -78,7 +78,8 @@ public:
         VkDevice device,
         uint32_t count,
         const VkGraphicsPipelineCreateInfo* pCreateInfos,
-        const VkPipeline* pPipelines) override;
+        const VkPipeline* pPipelines,
+        VkPipelineCache) override;
 
     void on_destroy_pipeline(
         VkDevice device,
