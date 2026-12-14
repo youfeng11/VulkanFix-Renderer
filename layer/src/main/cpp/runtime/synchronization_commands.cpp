@@ -147,10 +147,10 @@ void SynchronizationCommands::barrier(
         auto& optimizer = TBDRBarrierOptimizer::get();
         if (volume_layouts) {
             if (optimizer.tracks_transfers(device)) optimizer.on_cmd_action(commandBuffer);
-        } else {
-            optimizer.transfer_barrier(commandBuffer, dt.CmdPipelineBarrier,
+        } else if (optimizer.transfer_barrier(commandBuffer, dt.CmdPipelineBarrier,
                 srcStageMask, dstStageMask, dependencyFlags, memoryBarrierCount, pMemoryBarriers,
-                bufferMemoryBarrierCount, imageMemoryBarrierCount, transfer_scope);
+                bufferMemoryBarrierCount, imageMemoryBarrierCount, transfer_scope)) {
+            return;
         }
         dt.CmdPipelineBarrier(
             commandBuffer,

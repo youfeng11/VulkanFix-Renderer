@@ -32,6 +32,7 @@ public:
     void image_requirements2(const VkImageMemoryRequirementsInfo2*, VkMemoryRequirements2*);
     void sparse_image_requirements2(const VkImageSparseMemoryRequirementsInfo2*, uint32_t*, VkSparseImageMemoryRequirements2*);
 private:
+    void remember_image_bindings(uint32_t count, const VkBindImageMemoryInfo* infos);
     template<class T> T entry(T function, const char* name) const {
         return function ? function : context_.proc<T>(context_.device,name);
     }

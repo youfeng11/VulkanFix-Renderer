@@ -2,6 +2,7 @@
 #include "vk_common.h"
 #include <initializer_list>
 #include <new>
+#include <type_traits>
 namespace {
 using Signature = std::vector<uint64_t>;
 void append(Signature &s, std::initializer_list<uint64_t> v) {
@@ -68,7 +69,7 @@ TBDRBarrierOptimizer::TBDRBarrierOptimizer() {
         v = getenv("OPTIMIZE_BARRIER");
     if (!v || !*v)
         v = getenv("optimize_barrier");
-    m_enabled.store(option(v, true), std::memory_order_relaxed);
+    m_configuration.store(option(v, true) ? enabled_bit : 0, std::memory_order_relaxed);
     m_dedup_consecutive.store(option(getenv("VULKAN_FIX_BARRIER_DEDUP"), true),
                               std::memory_order_relaxed);
     LOGI("TBDRBarrierOptimizer: %s (adjacent barrier coverage)",
@@ -76,11 +77,9 @@ TBDRBarrierOptimizer::TBDRBarrierOptimizer() {
 }
 void TBDRBarrierOptimizer::set_enabled(bool enabled) {
     std::lock_guard<std::mutex> lock(m_tracker_mutex);
-    for (auto &e : m_trackers) {
-        e.second->hasLastBarrier.store(false, std::memory_order_relaxed);
-        e.second->signature.clear();
-    }
-    m_enabled.store(enabled, std::memory_order_relaxed);
+    const auto previous = m_configuration.load(std::memory_order_relaxed);
+    m_configuration.store(((previous & ~enabled_bit) + 2) | (enabled ? enabled_bit : 0),
+                          std::memory_order_relaxed);
 }
 void TBDRBarrierOptimizer::on_untracked_command(const char *name) {
     if (state_only_command(name)) return;
@@ -101,12 +100,15 @@ void TBDRBarrierOptimizer::maybe_log_stats() {
          (unsigned long long)m_stat_eliminated.load(std::memory_order_relaxed),
          (unsigned long long)m_stat_narrowed.load(std::memory_order_relaxed));
 }
-void TBDRBarrierOptimizer::enable_transfer_batching(VkDevice device) {
+void TBDRBarrierOptimizer::enable_transfer_batching(VkDevice device, VkDeviceSize image_granularity) {
     if (!device || !is_enabled() || !m_dedup_consecutive.load(std::memory_order_relaxed)) return;
     try {
         std::unique_lock<std::shared_mutex> lock(m_transfer_devices_mutex);
-        if (m_transfer_devices.insert(device).second)
+        auto [entry, inserted] = m_transfer_devices.try_emplace(device);
+        if (inserted) {
+            entry->second.image_granularity = image_granularity;
             m_transfer_device_count.fetch_add(1, std::memory_order_relaxed);
+        }
     } catch (const std::bad_alloc&) {
         // Recording can continue without batching.
     }
@@ -121,6 +123,101 @@ bool TBDRBarrierOptimizer::tracks_transfers(VkDevice device) const {
     if (!has_transfer_devices()) return false;
     std::shared_lock<std::shared_mutex> lock(m_transfer_devices_mutex);
     return m_transfer_devices.count(device) != 0;
+}
+
+void TBDRBarrierOptimizer::remember_transfer_memory(VkDevice device, VkDeviceMemory memory,
+    const VkMemoryAllocateInfo* info) {
+    if (!has_transfer_devices() || !memory || !info) return;
+    // Imports and export-capable allocations can alias storage through distinct
+    // handles. Accept only ordinary or dedicated allocations.
+    for (auto* node = static_cast<const VkBaseInStructure*>(info->pNext); node; node = node->pNext) {
+        if (node->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) continue;
+        if (node->sType != VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO ||
+            (reinterpret_cast<const VkMemoryAllocateFlagsInfo*>(node)->flags &
+             ~VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT))
+            return;
+    }
+    std::unique_lock<std::shared_mutex> lock(m_transfer_devices_mutex);
+    const auto owner = m_transfer_devices.find(device);
+    if (owner == m_transfer_devices.end()) return;
+    auto& tracking = owner->second;
+    try {
+        tracking.allocations.insert_or_assign(memory, ++tracking.next_allocation);
+    } catch (const std::bad_alloc&) {}
+}
+
+void TBDRBarrierOptimizer::forget_transfer_memory(VkDevice device, VkDeviceMemory memory) {
+    if (!has_transfer_devices()) return;
+    std::unique_lock<std::shared_mutex> lock(m_transfer_devices_mutex);
+    const auto owner = m_transfer_devices.find(device);
+    if (owner != m_transfer_devices.end()) owner->second.allocations.erase(memory);
+}
+
+void TBDRBarrierOptimizer::remember_transfer_bindings(VkDevice device, uint32_t count,
+    const VkBindBufferMemoryInfo* infos) {
+    if (!has_transfer_devices() || !infos || !count) return;
+    std::unique_lock<std::shared_mutex> lock(m_transfer_devices_mutex);
+    const auto owner = m_transfer_devices.find(device);
+    if (owner == m_transfer_devices.end()) return;
+    auto& tracking = owner->second;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto& info = infos[i];
+        tracking.buffers.erase(info.buffer);
+        if (info.pNext) continue;
+        const auto allocation = tracking.allocations.find(info.memory);
+        if (allocation == tracking.allocations.end()) continue;
+        try {
+            tracking.buffers.emplace(info.buffer,
+                vkfix::TransferBarrierRun::BufferBinding{allocation->second, info.memoryOffset});
+        } catch (const std::bad_alloc&) {}
+    }
+}
+
+void TBDRBarrierOptimizer::forget_transfer_buffer(VkDevice device, VkBuffer buffer) {
+    if (!has_transfer_devices()) return;
+    std::unique_lock<std::shared_mutex> lock(m_transfer_devices_mutex);
+    const auto owner = m_transfer_devices.find(device);
+    if (owner != m_transfer_devices.end()) owner->second.buffers.erase(buffer);
+}
+
+void TBDRBarrierOptimizer::remember_transfer_image(VkDevice device, const VkBindImageMemoryInfo& info,
+                                                  VkDeviceSize size) {
+    if (info.pNext || !size) return;
+    std::unique_lock<std::shared_mutex> lock(m_transfer_devices_mutex);
+    const auto owner = m_transfer_devices.find(device);
+    if (owner == m_transfer_devices.end()) return;
+    auto& tracking = owner->second;
+    const auto allocation = tracking.allocations.find(info.memory);
+    const auto granularity = tracking.image_granularity;
+    if (allocation == tracking.allocations.end() || !granularity || (granularity & (granularity - 1))) return;
+    auto range = vkfix::TransferBarrierRun::range({allocation->second, info.memoryOffset}, 0, size);
+    const auto padding = granularity - 1;
+    if (!range.allocation || range.end > std::numeric_limits<VkDeviceSize>::max() - padding) return;
+    // Mixed linear/optimal images can alias within a granularity page even if
+    // their byte ranges are disjoint. Use whole pages for any image pair.
+    range.begin &= ~padding;
+    range.end = (range.end + padding) & ~padding;
+    try {
+        tracking.images.insert_or_assign(info.image, range);
+    } catch (const std::bad_alloc&) {}
+}
+
+void TBDRBarrierOptimizer::forget_transfer_image(VkDevice device, VkImage image) {
+    if (!has_transfer_devices()) return;
+    std::unique_lock<std::shared_mutex> lock(m_transfer_devices_mutex);
+    const auto owner = m_transfer_devices.find(device);
+    if (owner != m_transfer_devices.end()) owner->second.images.erase(image);
+}
+
+TBDRBarrierOptimizer::TransferBindings TBDRBarrierOptimizer::transfer_bindings(
+    VkDevice device, VkBuffer src, VkBuffer dst) const {
+    std::shared_lock<std::shared_mutex> lock(m_transfer_devices_mutex);
+    const auto owner = m_transfer_devices.find(device);
+    if (owner == m_transfer_devices.end()) return {};
+    const auto& buffers = owner->second.buffers;
+    const auto from = buffers.find(src), to = buffers.find(dst);
+    if (from == buffers.end() || to == buffers.end()) return {};
+    return {from->second, to->second};
 }
 const std::shared_ptr<TBDRBarrierOptimizer::CmdTracker> &
 TBDRBarrierOptimizer::get_or_create_tracker(VkCommandBuffer cmd) {
@@ -180,25 +277,72 @@ void TBDRBarrierOptimizer::on_cmd_free(VkCommandBuffer cmd) {
     }
 }
 
-void TBDRBarrierOptimizer::transfer_barrier(VkCommandBuffer cmd, PFN_vkCmdPipelineBarrier record,
+bool TBDRBarrierOptimizer::copy_buffer(VkDevice device, VkCommandBuffer cmd, PFN_vkCmdCopyBuffer record,
+    VkBuffer src, VkBuffer dst, uint32_t count, const VkBufferCopy* regions) {
+    if (!has_transfer_devices()) {
+        on_cmd_transfer(cmd);
+        return false;
+    }
+    auto& cache = local_cache();
+    if (cmd && cache.cmd == cmd && cache.tracker && cache.tracker->valid.load(std::memory_order_relaxed) &&
+        cache.tracker->batch_transfers && is_enabled()) {
+        auto& tracker = *cache.tracker;
+        tracker.hasLastBarrier.store(false, std::memory_order_relaxed);
+        const auto bindings = tracker.transfers.can_batch_copy() && count == 1 ?
+            transfer_bindings(device, src, dst) : TransferBindings{};
+        return tracker.transfers.copy(cmd, record, src, dst, count, regions, bindings.first, bindings.second);
+    }
+    on_cmd_transfer(cmd);
+    return false;
+}
+
+void TBDRBarrierOptimizer::clear_color(VkDevice device, VkCommandBuffer cmd, VkImage image) {
+    if (!has_transfer_devices()) {
+        on_cmd_transfer(cmd);
+        return;
+    }
+    auto& cache = local_cache();
+    if (!cmd || cache.cmd != cmd || !cache.tracker ||
+        !cache.tracker->valid.load(std::memory_order_relaxed) || !cache.tracker->batch_transfers || !is_enabled()) {
+        on_cmd_transfer(cmd);
+        return;
+    }
+    auto& tracker = *cache.tracker;
+    tracker.hasLastBarrier.store(false, std::memory_order_relaxed);
+    vkfix::TransferBarrierRun::MemoryRange range{};
+    if (tracker.transfers.can_batch_clear()) {
+        std::shared_lock<std::shared_mutex> lock(m_transfer_devices_mutex);
+        const auto owner = m_transfer_devices.find(device);
+        if (owner != m_transfer_devices.end()) {
+            const auto binding = owner->second.images.find(image);
+            if (binding != owner->second.images.end()) range = binding->second;
+        }
+    }
+    tracker.transfers.clear(cmd, range);
+}
+
+bool TBDRBarrierOptimizer::transfer_barrier(VkCommandBuffer cmd, PFN_vkCmdPipelineBarrier record,
     VkPipelineStageFlags &src, VkPipelineStageFlags &dst, VkDependencyFlags flags,
     uint32_t memory_count, const VkMemoryBarrier *&memory, uint32_t buffer_count,
     uint32_t image_count, VkMemoryBarrier &scratch) {
-    if (!has_transfer_devices()) return;
+    if (!has_transfer_devices()) return false;
     if (!is_enabled()) {
         on_cmd_action(cmd); // A pending barrier must still reach the driver.
-        return;
+        return false;
     }
     auto &cache = local_cache();
     if (cache.cmd != cmd || !cache.tracker || !cache.tracker->valid.load(std::memory_order_relaxed)) {
         // A new recording thread cannot reuse another command's window.
         invalidate(cmd);
-        return;
+        return false;
     }
     auto &tracker = *cache.tracker;
-    if (tracker.batch_transfers && tracker.transfers.apply(cmd, record, src, dst, flags, memory_count,
-                                                          memory, buffer_count, image_count, scratch))
+    if (!tracker.batch_transfers) return false;
+    const auto result = tracker.transfers.apply(cmd, record, src, dst, flags, memory_count,
+                                                memory, buffer_count, image_count, scratch);
+    if (result != vkfix::TransferBarrierRun::BarrierResult::Record)
         m_stat_narrowed.fetch_add(1, std::memory_order_relaxed);
+    return result == vkfix::TransferBarrierRun::BarrierResult::Deferred;
 }
 TBDRBarrierOptimizer::MemoryScope TBDRBarrierOptimizer::memory_scope(
     VkPipelineStageFlags2 src, VkAccessFlags2 src_access, VkPipelineStageFlags2 dst,
@@ -228,21 +372,42 @@ TBDRBarrierOptimizer::MemoryScope TBDRBarrierOptimizer::memory_scope(
         return MemoryScope::CoveredDeviceCommands;
     return MemoryScope::Other;
 }
-bool TBDRBarrierOptimizer::retain_barrier(VkCommandBuffer cmd, Signature &signature, MemoryScope scope) {
-    std::lock_guard<std::mutex> lock(m_tracker_mutex);
+template <class T>
+bool TBDRBarrierOptimizer::retain_barrier(VkCommandBuffer cmd, T &signature, MemoryScope scope) {
     auto &cache = local_cache();
     if (cache.cmd != cmd || !cache.tracker || !cache.tracker->valid.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::mutex> lock(m_tracker_mutex);
         cache.tracker = get_or_create_tracker(cmd);
         cache.cmd = cmd;
     }
     auto &t = *cache.tracker;
-    if (t.hasLastBarrier.load(std::memory_order_relaxed) &&
-        (t.signature == signature || (t.full_device_memory && scope == MemoryScope::CoveredDeviceCommands))) {
-        m_stat_eliminated.fetch_add(1, std::memory_order_relaxed);
-        return false;
+    // Recording and resetting the same command buffer are externally synchronized.
+    // The map lock is only needed to resolve its tracker on a cache miss.
+    const auto configuration = m_configuration.load(std::memory_order_relaxed);
+    if (!(configuration & enabled_bit) || !m_tracking_complete.load(std::memory_order_relaxed)) {
+        record_action(cmd, t, false);
+        return true;
     }
-    t.signature.swap(signature);
+    if (t.hasLastBarrier.load(std::memory_order_relaxed) && t.barrier_configuration == configuration) {
+        const bool identical = [&] {
+            if constexpr (std::is_same_v<T, MemorySignature>)
+                return t.memory_signature == signature;
+            else
+                return !t.memory_signature.front() && t.signature == signature;
+        }();
+        if (identical || (t.full_device_memory && scope == MemoryScope::CoveredDeviceCommands)) {
+            m_stat_eliminated.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+    }
+    if constexpr (std::is_same_v<T, MemorySignature>) {
+        t.memory_signature = signature;
+    } else {
+        t.memory_signature.front() = 0;
+        t.signature.swap(signature);
+    }
     t.full_device_memory = scope == MemoryScope::FullDevice;
+    t.barrier_configuration = configuration;
     t.hasLastBarrier.store(true, std::memory_order_relaxed);
     return true;
 }
@@ -265,6 +430,17 @@ bool TBDRBarrierOptimizer::optimize_dependency_info(VkCommandBuffer cmd,
         (src->bufferMemoryBarrierCount && !src->pBufferMemoryBarriers) ||
         (src->imageMemoryBarrierCount && !src->pImageMemoryBarriers))
         return pass();
+    if (src->memoryBarrierCount == 1 && !src->bufferMemoryBarrierCount && !src->imageMemoryBarrierCount) {
+        const auto& b = src->pMemoryBarriers[0];
+        if (b.pNext) return pass();
+        // A nonzero tag distinguishes both API forms from variable-size signatures.
+        MemorySignature signature{(uint64_t{2} << 32) | src->dependencyFlags,
+            b.srcStageMask, b.srcAccessMask, b.dstStageMask, b.dstAccessMask};
+        const auto scope = src->dependencyFlags ? MemoryScope::Other :
+            memory_scope(b.srcStageMask, b.srcAccessMask, b.dstStageMask, b.dstAccessMask);
+        try { return retain_barrier(cmd, signature, scope); }
+        catch (const std::bad_alloc &) { return pass(); }
+    }
     try {
         auto &s = storage.signature;
         s.clear();
@@ -290,13 +466,7 @@ bool TBDRBarrierOptimizer::optimize_dependency_info(VkCommandBuffer cmd,
             scope2(s, b);
             image_range(s, b);
         }
-        auto scope = MemoryScope::Other;
-        if (!src->dependencyFlags && src->memoryBarrierCount == 1 &&
-            !src->bufferMemoryBarrierCount && !src->imageMemoryBarrierCount) {
-            const auto& b = src->pMemoryBarriers[0];
-            scope = memory_scope(b.srcStageMask, b.srcAccessMask, b.dstStageMask, b.dstAccessMask);
-        }
-        return retain_barrier(cmd, s, scope);
+        return retain_barrier(cmd, s, MemoryScope::Other);
     } catch (const std::bad_alloc &) {
         return pass();
     }
@@ -316,6 +486,14 @@ bool TBDRBarrierOptimizer::optimize_pipeline_barrier1(
     if (!m_dedup_consecutive.load(std::memory_order_relaxed) || (mc && !memory) ||
         (bc && !buffers) || (ic && !images))
         return pass();
+    if (mc == 1 && !bc && !ic) {
+        const auto& b = memory[0];
+        if (b.pNext) return pass();
+        MemorySignature signature{(uint64_t{1} << 32) | flags, src, b.srcAccessMask, dst, b.dstAccessMask};
+        const auto scope = flags ? MemoryScope::Other : memory_scope(src, b.srcAccessMask, dst, b.dstAccessMask);
+        try { return retain_barrier(cmd, signature, scope); }
+        catch (const std::bad_alloc &) { return pass(); }
+    }
     try {
         auto &s = storage.signature;
         s.clear();
@@ -340,10 +518,7 @@ bool TBDRBarrierOptimizer::optimize_pipeline_barrier1(
             append(s, {b.srcAccessMask, b.dstAccessMask});
             image_range(s, b);
         }
-        auto scope = MemoryScope::Other;
-        if (!flags && mc == 1 && !bc && !ic)
-            scope = memory_scope(src, memory[0].srcAccessMask, dst, memory[0].dstAccessMask);
-        return retain_barrier(cmd, s, scope);
+        return retain_barrier(cmd, s, MemoryScope::Other);
     } catch (const std::bad_alloc &) {
         return pass();
     }

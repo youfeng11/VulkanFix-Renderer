@@ -1,6 +1,6 @@
 #include "core/layer_manager.h"
 #include "core/tbdr_barrier_optimizer.h"
-namespace vkfix { void configure_legacy_transfer_batching(VkDevice); }
+namespace vkfix { void configure_legacy_transfer_batching(VkPhysicalDevice, VkDevice); }
 extern "C" {
 VK_LAYER_EXPORT VkResult VKAPI_CALL vkCreateDevice(
     VkPhysicalDevice physicalDevice,
@@ -11,7 +11,7 @@ VK_LAYER_EXPORT VkResult VKAPI_CALL vkCreateDevice(
     const auto result = LayerManager::get().dispatch_create_device(
         physicalDevice, pCreateInfo, pAllocator, pDevice);
     if (result == VK_SUCCESS && pDevice && *pDevice)
-        vkfix::configure_legacy_transfer_batching(*pDevice);
+        vkfix::configure_legacy_transfer_batching(physicalDevice, *pDevice);
     return result;
 }
 

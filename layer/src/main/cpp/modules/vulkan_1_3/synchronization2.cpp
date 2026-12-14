@@ -454,21 +454,36 @@ bool Synchronization2Module::on_cmd_wait_events2(
     return true;
 }
 
-bool Synchronization2Module::on_cmd_pipeline_barrier2(
-    VkCommandBuffer commandBuffer,
-    const VkDependencyInfo* pDependencyInfo,
-    VkDevice device,
-    const vkfix::policy::ImageCommandPolicy& attachments
-) {
-    if (!attachments.legacy_layouts && is_device_native(device)) {
-        const auto& dt = LayerManager::get().get_dispatch_table(device);
-        if (dt.CmdPipelineBarrier2) {
-            return false;
-        }
-        LOGW("synchronization2: device %p claimed native support but dt.CmdPipelineBarrier2 is null, falling back to emulation", device);
-    }
+static VkPipelineStageFlags legacy_endpoint(VkPipelineStageFlags stages, VkAccessFlags access,
+                                            VkPipelineStageFlagBits empty_stage) {
+    if (!stages) stages = empty_stage;
+    return stages == empty_stage && access ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : stages;
+}
 
-    if (!pDependencyInfo) return true;
+static void record_legacy_barrier(VkCommandBuffer cmd, PFN_vkCmdPipelineBarrier record, bool legacy_layouts,
+                                  const VkDependencyInfo& info, VkPipelineStageFlags src, VkPipelineStageFlags dst,
+                                  const VkMemoryBarrier* memory, const VkBufferMemoryBarrier* buffers,
+                                  const VkImageMemoryBarrier* images) {
+    if (legacy_layouts) {
+        LayerManager::get().dispatch_cmd_pipeline_barrier(cmd,src,dst,info.dependencyFlags,
+            info.memoryBarrierCount,memory,info.bufferMemoryBarrierCount,buffers,info.imageMemoryBarrierCount,images);
+        return;
+    }
+    auto& optimizer = TBDRBarrierOptimizer::get();
+    VkMemoryBarrier transfer_scope{};
+    if (info.pNext || (info.memoryBarrierCount && info.pMemoryBarriers->pNext)) {
+        optimizer.on_cmd_action(cmd);
+    } else if (optimizer.transfer_barrier(cmd, record, src, dst, info.dependencyFlags,
+            info.memoryBarrierCount, memory, info.bufferMemoryBarrierCount, info.imageMemoryBarrierCount,
+            transfer_scope)) {
+        return;
+    }
+    record(cmd, src, dst, info.dependencyFlags, info.memoryBarrierCount, memory,
+           info.bufferMemoryBarrierCount, buffers, info.imageMemoryBarrierCount, images);
+}
+
+static void lower_and_record_legacy_barriers(VkCommandBuffer cmd, PFN_vkCmdPipelineBarrier record,
+    bool legacy_layouts, const VkDependencyInfo* pDependencyInfo) {
 
     VkPipelineStageFlags combinedSrc = 0;
     VkPipelineStageFlags combinedDst = 0;
@@ -507,10 +522,10 @@ bool Synchronization2Module::on_cmd_pipeline_barrier2(
     if (combinedSrc == 0) combinedSrc = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
     if (combinedDst == 0) combinedDst = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
 
-    // Only these endpoint stages need widening based on the converted access masks.
+    VkAccessFlags src_access = 0, dst_access = 0;
+    // Only these endpoint stages need the accumulated access masks.
     if (combinedSrc == VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT ||
         combinedDst == VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT) {
-        VkAccessFlags src_access = 0, dst_access = 0;
         const auto collect_access = [&](const auto* barriers, uint32_t count) {
             for (uint32_t i = 0; i < count; ++i) {
                 src_access |= barriers[i].srcAccessMask;
@@ -520,44 +535,38 @@ bool Synchronization2Module::on_cmd_pipeline_barrier2(
         collect_access(v1MemBarriers, pDependencyInfo->memoryBarrierCount);
         collect_access(v1BufBarriers, pDependencyInfo->bufferMemoryBarrierCount);
         collect_access(v1ImgBarriers, pDependencyInfo->imageMemoryBarrierCount);
-        if (src_access && combinedSrc == VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT)
-            combinedSrc = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-        if (dst_access && combinedDst == VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT)
-            combinedDst = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     }
+    combinedSrc = legacy_endpoint(combinedSrc, src_access, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+    combinedDst = legacy_endpoint(combinedDst, dst_access, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
 
+    record_legacy_barrier(cmd, record, legacy_layouts, *pDependencyInfo, combinedSrc, combinedDst,
+                          v1MemBarriers, v1BufBarriers, v1ImgBarriers);
+}
+
+bool Synchronization2Module::on_cmd_pipeline_barrier2(
+    VkCommandBuffer commandBuffer,
+    const VkDependencyInfo* pDependencyInfo,
+    VkDevice device,
+    const vkfix::policy::ImageCommandPolicy& attachments
+) {
     const auto& dt = LayerManager::get().get_dispatch_table(device);
-    if (dt.CmdPipelineBarrier) {
-        if (attachments.legacy_layouts) {
-            LayerManager::get().dispatch_cmd_pipeline_barrier(commandBuffer,combinedSrc,combinedDst,pDependencyInfo->dependencyFlags,
-                pDependencyInfo->memoryBarrierCount,v1MemBarriers,pDependencyInfo->bufferMemoryBarrierCount,v1BufBarriers,
-                pDependencyInfo->imageMemoryBarrierCount,v1ImgBarriers);
-            return true;
-        }
-        const VkMemoryBarrier* driver_memory = v1MemBarriers;
-        VkMemoryBarrier transfer_scope{};
-        auto& optimizer = TBDRBarrierOptimizer::get();
-        if (pDependencyInfo->pNext || (pDependencyInfo->memoryBarrierCount &&
-                pDependencyInfo->pMemoryBarriers->pNext)) {
-            optimizer.on_cmd_action(commandBuffer);
-        } else {
-            optimizer.transfer_barrier(commandBuffer, dt.CmdPipelineBarrier,
-                combinedSrc, combinedDst, pDependencyInfo->dependencyFlags, pDependencyInfo->memoryBarrierCount,
-                driver_memory, pDependencyInfo->bufferMemoryBarrierCount, pDependencyInfo->imageMemoryBarrierCount,
-                transfer_scope);
-        }
-        dt.CmdPipelineBarrier(
-            commandBuffer,
-            combinedSrc,
-            combinedDst,
-            pDependencyInfo->dependencyFlags,
-            pDependencyInfo->memoryBarrierCount,
-            driver_memory,
-            pDependencyInfo->bufferMemoryBarrierCount,
-            v1BufBarriers,
-            pDependencyInfo->imageMemoryBarrierCount,
-            v1ImgBarriers
-        );
+    if (!attachments.legacy_layouts && is_device_native(device)) {
+        if (dt.CmdPipelineBarrier2) return false;
+        LOGW("synchronization2: device %p claimed native support but dt.CmdPipelineBarrier2 is null, falling back to emulation", device);
+    }
+    if (!pDependencyInfo || !dt.CmdPipelineBarrier) return true;
+
+    const auto& info = *pDependencyInfo;
+    if (info.memoryBarrierCount == 1 && !info.bufferMemoryBarrierCount && !info.imageMemoryBarrierCount) {
+        VkMemoryBarrier memory;
+        VkPipelineStageFlags src = 0, dst = 0;
+        vkfix::backend::lower_dependency(info, &memory, nullptr, nullptr, src, dst);
+        src = legacy_endpoint(src, memory.srcAccessMask, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+        dst = legacy_endpoint(dst, memory.dstAccessMask, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+        record_legacy_barrier(commandBuffer, dt.CmdPipelineBarrier, attachments.legacy_layouts,
+                              info, src, dst, &memory, nullptr, nullptr);
+    } else {
+        lower_and_record_legacy_barriers(commandBuffer, dt.CmdPipelineBarrier, attachments.legacy_layouts, pDependencyInfo);
     }
     return true;
 }

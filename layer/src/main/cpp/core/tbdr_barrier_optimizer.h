@@ -1,12 +1,13 @@
 #ifndef TBDR_BARRIER_OPTIMIZER_H
 #define TBDR_BARRIER_OPTIMIZER_H
 
+#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
-#include <unordered_set>
+#include <utility>
 #include <vector>
 #include <vulkan/vulkan.h>
 #include "transfer_barrier_run.h"
@@ -18,6 +19,7 @@
  * with complete command tracking.
  */
 class TBDRBarrierOptimizer {
+    using MemorySignature = std::array<uint64_t, 5>;
   public:
     static TBDRBarrierOptimizer &get();
 
@@ -52,7 +54,9 @@ class TBDRBarrierOptimizer {
 
     struct CmdTracker {
         std::vector<uint64_t> signature;
+        MemorySignature memory_signature{};
         bool full_device_memory = false;
+        uint64_t barrier_configuration = 0;
         std::atomic<bool> hasLastBarrier{false};
         std::atomic<bool> valid{true};
         vkfix::TransferBarrierRun transfers;
@@ -80,16 +84,25 @@ class TBDRBarrierOptimizer {
 
     // Configuration
     inline bool is_enabled() const {
-        return m_enabled.load(std::memory_order_relaxed) &&
+        return (m_configuration.load(std::memory_order_relaxed) & enabled_bit) &&
                m_tracking_complete.load(std::memory_order_relaxed);
     }
     void set_enabled(bool enabled);
     void on_untracked_command(const char *name);
     static bool state_only_command(const char *name);
-    void enable_transfer_batching(VkDevice device);
+    void enable_transfer_batching(VkDevice device, VkDeviceSize image_granularity = 0);
     void forget_transfer_device(VkDevice device);
     bool tracks_transfers(VkDevice device) const;
-    void transfer_barrier(VkCommandBuffer cmd, PFN_vkCmdPipelineBarrier record,
+    void remember_transfer_memory(VkDevice device, VkDeviceMemory memory, const VkMemoryAllocateInfo* info);
+    void forget_transfer_memory(VkDevice device, VkDeviceMemory memory);
+    void remember_transfer_bindings(VkDevice device, uint32_t count, const VkBindBufferMemoryInfo* infos);
+    void forget_transfer_buffer(VkDevice device, VkBuffer buffer);
+    void remember_transfer_image(VkDevice device, const VkBindImageMemoryInfo& info, VkDeviceSize size);
+    void forget_transfer_image(VkDevice device, VkImage image);
+    void clear_color(VkDevice device, VkCommandBuffer cmd, VkImage image);
+    bool copy_buffer(VkDevice device, VkCommandBuffer cmd, PFN_vkCmdCopyBuffer record,
+        VkBuffer src, VkBuffer dst, uint32_t count, const VkBufferCopy* regions);
+    bool transfer_barrier(VkCommandBuffer cmd, PFN_vkCmdPipelineBarrier record,
         VkPipelineStageFlags &src, VkPipelineStageFlags &dst, VkDependencyFlags flags,
         uint32_t memory_count, const VkMemoryBarrier *&memory, uint32_t buffer_count,
         uint32_t image_count, VkMemoryBarrier &scratch);
@@ -127,7 +140,7 @@ class TBDRBarrierOptimizer {
     static void record_action(VkCommandBuffer cmd, CmdTracker &tracker, bool transfer) {
         tracker.hasLastBarrier.store(false, std::memory_order_relaxed);
         if (!tracker.batch_transfers) return;
-        if (transfer) tracker.transfers.transfer();
+        if (transfer) tracker.transfers.transfer(cmd);
         else tracker.transfers.finish(cmd);
     }
     void invalidate_slow(VkCommandBuffer cmd, TrackerCache &cache, bool transfer);
@@ -144,11 +157,23 @@ class TBDRBarrierOptimizer {
         invalidate_slow(cmd, cache, transfer);
     }
     enum class MemoryScope { Other, FullDevice, CoveredDeviceCommands };
+    struct TransferDevice {
+        std::unordered_map<VkDeviceMemory, uint64_t> allocations;
+        std::unordered_map<VkBuffer, vkfix::TransferBarrierRun::BufferBinding> buffers;
+        std::unordered_map<VkImage, vkfix::TransferBarrierRun::MemoryRange> images;
+        VkDeviceSize image_granularity = 0;
+        uint64_t next_allocation = 0;
+    };
+    using TransferBindings = std::pair<vkfix::TransferBarrierRun::BufferBinding, vkfix::TransferBarrierRun::BufferBinding>;
+    TransferBindings transfer_bindings(VkDevice device, VkBuffer src, VkBuffer dst) const;
     static MemoryScope memory_scope(VkPipelineStageFlags2 src, VkAccessFlags2 src_access,
                                     VkPipelineStageFlags2 dst, VkAccessFlags2 dst_access);
-    bool retain_barrier(VkCommandBuffer cmd, std::vector<uint64_t> &signature, MemoryScope scope);
+    template <class Signature> bool retain_barrier(VkCommandBuffer cmd, Signature &signature, MemoryScope scope);
 
-    std::atomic<bool> m_enabled{false};
+    // The low bit enables optimization. The remaining bits distinguish
+    // configurations so a signature recorded before a toggle cannot match.
+    static constexpr uint64_t enabled_bit = 1;
+    std::atomic<uint64_t> m_configuration{0};
     std::atomic<bool> m_tracking_complete{true};
     std::atomic<bool> m_dedup_consecutive{false};
 
@@ -156,7 +181,7 @@ class TBDRBarrierOptimizer {
     std::atomic<uint64_t> m_creation_epoch{0};
     std::unordered_map<uint64_t, std::shared_ptr<CmdTracker>> m_trackers;
     mutable std::shared_mutex m_transfer_devices_mutex;
-    std::unordered_set<VkDevice> m_transfer_devices;
+    std::unordered_map<VkDevice, TransferDevice> m_transfer_devices;
     std::atomic<uint32_t> m_transfer_device_count{0};
 
     std::atomic<uint64_t> m_stat_total{0};

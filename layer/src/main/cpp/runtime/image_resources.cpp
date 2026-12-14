@@ -7,6 +7,7 @@
 #include "core/msaa_resolve_image.h"
 #include "core/input_pnext_copy.h"
 #include "core/imageless_framebuffer_manager.h"
+#include "core/tbdr_barrier_optimizer.h"
 #include "core/vk_pnext.h"
 
 namespace vkfix::runtime {
@@ -164,6 +165,7 @@ void ImageResources::destroy_image(
     const VkAllocationCallbacks* pAllocator
 ) {
     const auto device = context_.device;
+    TBDRBarrierOptimizer::get().forget_transfer_image(device, image);
     const auto image_info = vkfix::MultiviewAttachments::get().acquire_image(device,image);
     const bool aliased = image_info && image_info->linear_aliases;
     vkfix::MultiviewAttachments::get().forget_image(device, image);

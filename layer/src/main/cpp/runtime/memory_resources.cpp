@@ -5,6 +5,7 @@
 #include "core/singleton_device_group.h"
 #include "core/memory_requirements_repair.h"
 #include "core/legacy_query_array.h"
+#include "core/tbdr_barrier_optimizer.h"
 #include "core/vk_pnext.h"
 namespace vkfix::runtime {
 VkResult MemoryResources::create_buffer(const VkBufferCreateInfo* info, const VkAllocationCallbacks* allocator, VkBuffer* buffer) {
@@ -17,6 +18,7 @@ VkResult MemoryResources::create_buffer(const VkBufferCreateInfo* info, const Vk
     return result;
 }
 void MemoryResources::destroy_buffer(VkBuffer buffer, const VkAllocationCallbacks* allocator) {
+    TBDRBarrierOptimizer::get().forget_transfer_buffer(context_.device, buffer);
     VertexStoreEmulator::get().erase_buffer(context_.device,buffer);
     if (!context_.native) return;
     if (const auto destroy = entry(context_.native->DestroyBuffer,"vkDestroyBuffer")) destroy(context_.device,buffer,allocator);
@@ -41,9 +43,13 @@ VkResult MemoryResources::allocate(const VkMemoryAllocateInfo* info, const VkAll
         if (status != VK_SUCCESS) { if (memory) *memory = VK_NULL_HANDLE; return status; }
         shared = *info; shared.pNext = shared_chain.head(); info = &shared;
     }
-    return allocate(context_.device,info,allocator,memory);
+    const auto result = allocate(context_.device,info,allocator,memory);
+    if (result == VK_SUCCESS && memory)
+        TBDRBarrierOptimizer::get().remember_transfer_memory(context_.device, *memory, info);
+    return result;
 }
 void MemoryResources::free(VkDeviceMemory memory, const VkAllocationCallbacks* allocator) {
+    TBDRBarrierOptimizer::get().forget_transfer_memory(context_.device, memory);
     if (!context_.native) return;
     if (const auto release = entry(context_.native->FreeMemory,"vkFreeMemory")) release(context_.device,memory,allocator);
 }
@@ -59,14 +65,38 @@ void MemoryResources::unmap(VkDeviceMemory memory) {
 VkResult MemoryResources::bind_buffer(VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset) {
     if (!context_.native) return VK_ERROR_INITIALIZATION_FAILED;
     const auto bind = entry(context_.native->BindBufferMemory,"vkBindBufferMemory");
-    return bind ? bind(context_.device,buffer,memory,offset) : VK_ERROR_INITIALIZATION_FAILED;
+    if (!bind) return VK_ERROR_INITIALIZATION_FAILED;
+    const auto result = bind(context_.device,buffer,memory,offset);
+    if (result == VK_SUCCESS) {
+        const VkBindBufferMemoryInfo info{VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO, nullptr, buffer, memory, offset};
+        TBDRBarrierOptimizer::get().remember_transfer_bindings(context_.device, 1, &info);
+    }
+    return result;
 }
 VkResult MemoryResources::bind_image(VkImage image, VkDeviceMemory memory, VkDeviceSize offset) {
     const auto info = vkfix::MultiviewAttachments::get().acquire_image(context_.device,image);
     if (info && info->linear_aliases) return info->linear_aliases->bind(memory,offset);
     if (!context_.native) return VK_ERROR_INITIALIZATION_FAILED;
     const auto bind = entry(context_.native->BindImageMemory,"vkBindImageMemory");
-    return bind ? bind(context_.device,image,memory,offset) : VK_ERROR_INITIALIZATION_FAILED;
+    if (!bind) return VK_ERROR_INITIALIZATION_FAILED;
+    const auto result = bind(context_.device,image,memory,offset);
+    if (result == VK_SUCCESS) {
+        const VkBindImageMemoryInfo binding{VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, nullptr, image, memory, offset};
+        remember_image_bindings(1, &binding);
+    }
+    return result;
+}
+void MemoryResources::remember_image_bindings(uint32_t count, const VkBindImageMemoryInfo* infos) {
+    auto& optimizer = TBDRBarrierOptimizer::get();
+    const auto query = context_.native->GetImageMemoryRequirements;
+    if (!infos || !count || !query || !optimizer.tracks_transfers(context_.device)) return;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto& info = infos[i];
+        if (info.pNext || !info.memory) continue;
+        VkMemoryRequirements requirements{};
+        query(context_.device, info.image, &requirements);
+        optimizer.remember_transfer_image(context_.device, info, requirements.size);
+    }
 }
 void MemoryResources::buffer_requirements(VkBuffer buffer, VkMemoryRequirements* output) {
     if (!context_.native) return;
@@ -92,13 +122,18 @@ VkResult MemoryResources::bind_buffers(
     VkResult res = VK_SUCCESS;
     if (context_.bind_module && context_.bind_module->is_enabled()) {
         if (context_.bind_module->on_bind_buffer_memory2(device, bindInfoCount, pBindInfos, res)) {
+            if (res == VK_SUCCESS)
+                TBDRBarrierOptimizer::get().remember_transfer_bindings(device, bindInfoCount, pBindInfos);
             return res;
         }
     }
 
     const auto real_fn = context_.native->BindBufferMemory2;
     if (real_fn) {
-        return real_fn(device, bindInfoCount, pBindInfos);
+        res = real_fn(device, bindInfoCount, pBindInfos);
+        if (res == VK_SUCCESS)
+            TBDRBarrierOptimizer::get().remember_transfer_bindings(device, bindInfoCount, pBindInfos);
+        return res;
     }
 
     if (bindInfoCount == 0 || !pBindInfos) return VK_SUCCESS;
@@ -119,6 +154,7 @@ VkResult MemoryResources::bind_buffers(
         VkResult r = real_bind(device, pBindInfos[i].buffer, pBindInfos[i].memory, pBindInfos[i].memoryOffset);
         if (r != VK_SUCCESS) return r;
     }
+    TBDRBarrierOptimizer::get().remember_transfer_bindings(device, bindInfoCount, pBindInfos);
     return VK_SUCCESS;
 }
 
@@ -158,13 +194,16 @@ VkResult MemoryResources::bind_images(
     VkResult res = VK_SUCCESS;
     if (context_.bind_module && context_.bind_module->is_enabled()) {
         if (context_.bind_module->on_bind_image_memory2(device, bindInfoCount, pBindInfos, res)) {
+            if (res == VK_SUCCESS) remember_image_bindings(bindInfoCount, pBindInfos);
             return res;
         }
     }
 
     const auto real_fn = context_.native->BindImageMemory2;
     if (real_fn) {
-        return real_fn(device, bindInfoCount, pBindInfos);
+        res = real_fn(device, bindInfoCount, pBindInfos);
+        if (res == VK_SUCCESS) remember_image_bindings(bindInfoCount, pBindInfos);
+        return res;
     }
 
     if (bindInfoCount == 0 || !pBindInfos) return VK_SUCCESS;
@@ -185,6 +224,7 @@ VkResult MemoryResources::bind_images(
         VkResult r = real_bind(device, pBindInfos[i].image, pBindInfos[i].memory, pBindInfos[i].memoryOffset);
         if (r != VK_SUCCESS) return r;
     }
+    remember_image_bindings(bindInfoCount, pBindInfos);
     return VK_SUCCESS;
 }
 

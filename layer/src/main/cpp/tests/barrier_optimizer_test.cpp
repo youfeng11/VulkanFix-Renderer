@@ -6,6 +6,18 @@
 static unsigned failures = 0, checks = 0;
 static unsigned transfer_closes = 0;
 static bool transfer_close_valid = true;
+static std::vector<unsigned> copy_stream;
+static std::vector<VkDeviceSize> copy_offsets;
+static VKAPI_ATTR void VKAPI_CALL batch_copy(VkCommandBuffer, VkBuffer, VkBuffer, uint32_t count, const VkBufferCopy* copies) {
+    copy_stream.push_back(count);
+    for (uint32_t i = 0; i < count; ++i) copy_offsets.push_back(copies[i].dstOffset);
+}
+static VKAPI_ATTR void VKAPI_CALL batch_barrier(VkCommandBuffer, VkPipelineStageFlags src,
+    VkPipelineStageFlags dst, VkDependencyFlags, uint32_t, const VkMemoryBarrier*,
+    uint32_t, const VkBufferMemoryBarrier*, uint32_t, const VkImageMemoryBarrier*) {
+    copy_stream.push_back(src == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT ? 100 :
+        dst == VK_PIPELINE_STAGE_TRANSFER_BIT ? 101 : 102);
+}
 static VKAPI_ATTR void VKAPI_CALL close_transfer(VkCommandBuffer, VkPipelineStageFlags src,
     VkPipelineStageFlags dst, VkDependencyFlags flags, uint32_t memory_count, const VkMemoryBarrier* memory,
     uint32_t buffer_count, const VkBufferMemoryBarrier*, uint32_t image_count, const VkImageMemoryBarrier*) {
@@ -83,6 +95,13 @@ int main() {
     memory = original;
     opt.on_cmd_action(cmd);
     check(send(), "an intervening GPU action retains a repeated barrier");
+    VkMemoryBarrier2 pair[]{memory, memory};
+    info.memoryBarrierCount = 2;
+    info.pMemoryBarriers = pair;
+    check(send() && !send(), "a variable-size signature replaces the previous single barrier");
+    info.memoryBarrierCount = 1;
+    info.pMemoryBarriers = &memory;
+    check(send() && !send(), "a single barrier replaces the variable-size signature");
     opt.on_cmd_reset(cmd);
     check(send(), "recording reset discards the previous barrier signature");
     opt.on_cmd_action(cmd); // Keep this thread's tracker reference across a rerecord on another thread.
@@ -157,11 +176,11 @@ int main() {
     check(send() && send() && out.pNext == &extension,
           "dependency extension chains remain untouched");
     info.pNext = nullptr;
+    check(send() && !send(), "the command retains a duplicate signature before toggling optimization");
     opt.set_enabled(false);
     check(send(), "disabled optimizer passes original barriers through");
-    opt.on_cmd_action(cmd);
     opt.set_enabled(true);
-    check(send(), "reenabling optimization cannot reuse stale history");
+    check(send() && !send(), "reenabling optimization records a fresh signature without an intervening command");
     TBDRBarrierOptimizer::ScratchStorage1 legacy;
     VkPipelineStageFlags src = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, dst = src;
     VkDependencyFlags flags = 0;
@@ -263,7 +282,7 @@ int main() {
           "an action sees a first barrier retained by another thread after a cached miss");
     opt.on_cmd_free(cmd);
     const auto batching_device = (VkDevice)(uintptr_t)0x200;
-    opt.enable_transfer_batching(batching_device);
+    opt.enable_transfer_batching(batching_device, 16);
     const auto global_dependency = [&] {
         VkPipelineStageFlags src = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, dst = src;
         VkDependencyFlags flags = 0;
@@ -288,6 +307,171 @@ int main() {
     check(global_dependency() && transfer_closes == 0, "successive transfer barriers share pending device visibility");
     opt.on_cmd_action(cmd);
     check(transfer_closes == 1 && transfer_close_valid, "the first following action sees one full transfer dependency");
+
+    const auto src_buffer = (VkBuffer)uint64_t(0x501), dst_buffer = (VkBuffer)uint64_t(0x502);
+    const auto src_memory = (VkDeviceMemory)uint64_t(0x601), dst_memory = (VkDeviceMemory)uint64_t(0x602);
+    VkMemoryAllocateInfo allocated{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    opt.remember_transfer_memory(batching_device, src_memory, &allocated);
+    opt.remember_transfer_memory(batching_device, dst_memory, &allocated);
+    VkBindBufferMemoryInfo bindings[]{
+        {VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO, nullptr, src_buffer, src_memory, 0},
+        {VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO, nullptr, dst_buffer, dst_memory, 0},
+    };
+    opt.remember_transfer_bindings(batching_device, 2, bindings);
+    const auto copy_boundary = [&] {
+        VkPipelineStageFlags src = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, dst = src;
+        const VkMemoryBarrier full{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+            VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+        const VkMemoryBarrier* memory = &full;
+        VkMemoryBarrier scratch{};
+        if (!opt.transfer_barrier(cmd, batch_barrier, src, dst, 0, 1, memory, 0, 0, scratch))
+            batch_barrier(cmd, src, dst, 0, 1, memory, 0, nullptr, 0, nullptr);
+    };
+    const auto copy_range = [&](VkBuffer source, VkBuffer destination, VkDeviceSize read, VkDeviceSize write) {
+        const VkBufferCopy region{read, write, 16};
+        if (!opt.copy_buffer(batching_device, cmd, batch_copy, source, destination, 1, &region))
+            batch_copy(cmd, source, destination, 1, &region);
+    };
+    const auto copy_at = [&](VkDeviceSize offset) { copy_range(src_buffer, dst_buffer, 0, offset); };
+    opt.on_cmd_begin(cmd, batching_device);
+    copy_boundary(); copy_at(0); copy_boundary(); copy_at(16); copy_boundary(); copy_at(32);
+    opt.on_cmd_action(cmd);
+    check(copy_stream == std::vector<unsigned>{100, 3, 102} &&
+          copy_offsets == std::vector<VkDeviceSize>{0, 16, 32},
+          "independent copies combine in source order and preserve the dependency to later work");
+
+    copy_stream.clear();
+    opt.on_cmd_begin(cmd, batching_device);
+    copy_boundary(); copy_at(0); copy_boundary(); copy_at(8);
+    opt.on_cmd_action(cmd);
+    check(copy_stream == std::vector<unsigned>{100, 1, 101, 1, 102}, "overlapping destinations preserve copy ordering");
+    copy_stream.clear();
+    opt.on_cmd_begin(cmd, batching_device);
+    copy_boundary(); copy_at(0); copy_boundary();
+    opt.on_cmd_transfer(cmd);
+    check(copy_stream == std::vector<unsigned>{100, 1, 101}, "intervening transfers flush a pending copy and its separator");
+    opt.on_cmd_reset(cmd);
+    check(copy_stream == std::vector<unsigned>{100, 1, 101}, "reset drops the old recording's deferred visibility");
+
+    copy_stream.clear();
+    bindings[1].memory = src_memory;
+    bindings[1].memoryOffset = 64;
+    opt.remember_transfer_bindings(batching_device, 2, bindings);
+    opt.on_cmd_begin(cmd, batching_device);
+    copy_boundary(); copy_at(0); copy_boundary(); copy_at(16);
+    opt.on_cmd_action(cmd);
+    check(copy_stream == std::vector<unsigned>{100, 2, 102}, "copies in one allocation combine when their physical ranges are disjoint");
+
+    const auto alias = (VkBuffer)uint64_t(0x503);
+    const VkBindBufferMemoryInfo alias_binding{VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO, nullptr, alias, src_memory, 32};
+    opt.remember_transfer_bindings(batching_device, 1, &alias_binding);
+    copy_stream.clear();
+    opt.on_cmd_begin(cmd, batching_device);
+    copy_boundary(); copy_at(0); copy_boundary(); copy_range(src_buffer, alias, 16, 0);
+    opt.on_cmd_action(cmd);
+    check(copy_stream == std::vector<unsigned>{100, 1, 1, 102},
+          "copies to independent ranges of different buffers share the final dependency");
+
+    copy_stream.clear();
+    opt.on_cmd_begin(cmd, batching_device);
+    copy_boundary(); copy_at(0); copy_boundary(); copy_range(src_buffer, alias, 16, 0);
+    copy_boundary(); copy_range(alias, dst_buffer, 32, 32);
+    opt.on_cmd_action(cmd);
+    check(copy_stream == std::vector<unsigned>{100, 1, 1, 101, 1, 102},
+          "reading an earlier write through a different buffer restores ordering across the whole batch");
+
+    copy_stream.clear();
+    opt.on_cmd_begin(cmd, batching_device);
+    copy_boundary(); copy_range(alias, dst_buffer, 0, 0);
+    copy_boundary(); copy_range(src_buffer, alias, 0, 0);
+    opt.on_cmd_action(cmd);
+    check(copy_stream == std::vector<unsigned>{100, 1, 101, 1, 102},
+          "writing a range still read through an alias preserves the separator");
+
+    const auto first_image = (VkImage)uint64_t(0x701), second_image = (VkImage)uint64_t(0x702);
+    const auto third_image = (VkImage)uint64_t(0x703), aliased_image = (VkImage)uint64_t(0x704);
+    const auto bind_image = [&](VkImage image, VkDeviceSize offset) {
+        const VkBindImageMemoryInfo binding{VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO, nullptr, image, dst_memory, offset};
+        opt.remember_transfer_image(batching_device, binding, 8);
+    };
+    bind_image(first_image, 0);
+    bind_image(second_image, 16);
+    bind_image(third_image, 32);
+    bind_image(aliased_image, 8); // Disjoint bytes, but the same bufferImageGranularity page.
+    const auto clear_boundary = [&](VkAccessFlags dst_access = VK_ACCESS_TRANSFER_WRITE_BIT) {
+        VkPipelineStageFlags src = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, dst = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        const VkMemoryBarrier dependency{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, dst_access};
+        const VkMemoryBarrier* memory = &dependency;
+        VkMemoryBarrier scratch{};
+        if (!opt.transfer_barrier(cmd, batch_barrier, src, dst, 0, 1, memory, 0, 0, scratch))
+            batch_barrier(cmd, src, dst, 0, 1, memory, 0, nullptr, 0, nullptr);
+    };
+    const auto clear = [&](VkImage image) {
+        opt.clear_color(batching_device, cmd, image);
+        copy_stream.push_back(200);
+    };
+    copy_stream.clear();
+    opt.on_cmd_begin(cmd, batching_device);
+    clear_boundary(); clear(first_image); clear_boundary(); clear(second_image); clear_boundary(); clear(third_image);
+    opt.on_cmd_action(cmd);
+    check(copy_stream == std::vector<unsigned>{100, 200, 200, 200, 101},
+          "three independent clears share one transfer-only trailing dependency");
+
+    copy_stream.clear();
+    opt.on_cmd_begin(cmd, batching_device);
+    clear_boundary(); clear(first_image); clear_boundary(); clear(aliased_image);
+    opt.on_cmd_action(cmd);
+    check(copy_stream == std::vector<unsigned>{100, 200, 101, 200},
+          "two clears on a shared granularity page preserve the intervening dependency");
+
+    copy_stream.clear();
+    opt.on_cmd_begin(cmd, batching_device);
+    clear_boundary(); clear(first_image); clear_boundary(); clear(second_image);
+    clear_boundary(VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    opt.on_cmd_action(cmd);
+    check(copy_stream == std::vector<unsigned>{100, 200, 200, 100},
+          "a following dependency covering transfer writes doubles as the clear batch close");
+
+    copy_stream.clear();
+    opt.on_cmd_begin(cmd, batching_device);
+    clear_boundary(); clear(first_image); clear_boundary(); clear(VK_NULL_HANDLE);
+    opt.on_cmd_action(cmd);
+    check(copy_stream == std::vector<unsigned>{100, 200, 101, 200},
+          "an untracked image closes the batch before its clear");
+
+    copy_stream.clear();
+    opt.on_cmd_begin(cmd, batching_device);
+    clear_boundary(); clear(first_image); clear_boundary(); clear(second_image);
+    clear_boundary(); clear(first_image);
+    opt.on_cmd_action(cmd);
+    check(copy_stream == std::vector<unsigned>{100, 200, 200, 101, 200},
+          "a clear matching an earlier image is ordered after every write in the batch");
+
+    copy_stream.clear();
+    opt.on_cmd_begin(cmd, batching_device);
+    clear_boundary(); clear(first_image); clear_boundary(); clear(second_image);
+    clear_boundary(VK_ACCESS_TRANSFER_READ_BIT);
+    opt.on_cmd_action(cmd);
+    check(copy_stream == std::vector<unsigned>{100, 200, 200, 101, 100},
+          "a following read-only barrier preserves the separate transfer-write dependency");
+
+    copy_stream.clear();
+    opt.on_cmd_begin(cmd, batching_device);
+    clear_boundary(); clear(first_image); clear_boundary(); clear(second_image);
+    opt.on_cmd_reset(cmd);
+    opt.on_cmd_action(cmd);
+    check(copy_stream == std::vector<unsigned>{100, 200, 200},
+          "resetting a command buffer drops its deferred clear dependency");
+
+    for (const auto image : {first_image, second_image, third_image, aliased_image})
+        opt.forget_transfer_image(batching_device, image);
+
+    opt.forget_transfer_buffer(batching_device, alias);
+    opt.forget_transfer_buffer(batching_device, src_buffer);
+    opt.forget_transfer_buffer(batching_device, dst_buffer);
+    opt.forget_transfer_memory(batching_device, src_memory);
+    opt.forget_transfer_memory(batching_device, dst_memory);
+
     opt.on_cmd_begin(cmd, batching_device);
     global_dependency();
     opt.on_cmd_transfer(cmd);

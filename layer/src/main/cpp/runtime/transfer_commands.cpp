@@ -18,11 +18,11 @@ void TransferCommands::copy_buffer(
     uint32_t regionCount,
     const VkBufferCopy* pRegions
 ) {
-    TBDRBarrierOptimizer::get().on_cmd_transfer(commandBuffer);
     const auto backend = context_.backend_for_command(context_.owner,commandBuffer);
     const auto device = backend.device;
     const auto& dt = *backend.native;
-    if (dt.CmdCopyBuffer) {
+    if (!TBDRBarrierOptimizer::get().copy_buffer(device, commandBuffer, dt.CmdCopyBuffer,
+            srcBuffer, dstBuffer, regionCount, pRegions) && dt.CmdCopyBuffer) {
         dt.CmdCopyBuffer(commandBuffer, srcBuffer, dstBuffer, regionCount, pRegions);
     }
 }
@@ -121,10 +121,10 @@ void TransferCommands::clear_color(
     uint32_t rangeCount,
     const VkImageSubresourceRange* pRanges
 ) {
-    TBDRBarrierOptimizer::get().on_cmd_transfer(commandBuffer);
     const auto backend = context_.backend_for_command(context_.owner,commandBuffer);
     const auto device = backend.device;
     const auto& dt = *backend.native;
+    TBDRBarrierOptimizer::get().clear_color(device, commandBuffer, dt.CmdClearColorImage ? image : VK_NULL_HANDLE);
     if (dt.CmdClearColorImage) {
         if (imageLayout != VK_IMAGE_LAYOUT_GENERAL && context_.policy_for_device(context_.owner,device).legacy_layouts)
             imageLayout = vkfix::attachment_image_layout(device,image,imageLayout);

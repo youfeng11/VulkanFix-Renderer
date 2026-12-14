@@ -46,6 +46,13 @@ bool command_buffer_lifecycle_proc(const char* name) {
         !strcmp(name, "vkFreeCommandBuffers") || !strcmp(name, "vkResetCommandPool") ||
         !strcmp(name, "vkDestroyCommandPool") || !strcmp(name, "vkDestroyDevice");
 }
+bool transfer_memory_proc(const char* name) {
+    return !strcmp(name, "vkAllocateMemory") || !strcmp(name, "vkFreeMemory") ||
+        !strcmp(name, "vkDestroyBuffer") || !strcmp(name, "vkBindBufferMemory") ||
+        !strcmp(name, "vkBindBufferMemory2") || !strcmp(name, "vkBindBufferMemory2KHR") ||
+        !strcmp(name, "vkDestroyImage") || !strcmp(name, "vkBindImageMemory") ||
+        !strcmp(name, "vkBindImageMemory2") || !strcmp(name, "vkBindImageMemory2KHR");
+}
 }
 
 extern "C" {
@@ -350,6 +357,7 @@ static inline PFN_vkVoidFunction lookup_layer_proc(const char* pName, bool is_de
     }
     case 'B': {
         MATCH(vkBeginCommandBuffer);
+        MATCH(vkBindBufferMemory);
         MATCH(vkBindBufferMemory2);
         MATCH(vkBindBufferMemory2KHR);
         MATCH(vkBindImageMemory2);
@@ -358,6 +366,7 @@ static inline PFN_vkVoidFunction lookup_layer_proc(const char* pName, bool is_de
     }
     case 'F': {
         MATCH(vkFreeCommandBuffers);
+        MATCH(vkFreeMemory);
         return NULL;
     }
     case 'R': {
@@ -482,7 +491,7 @@ VK_LAYER_EXPORT PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice devic
     const bool batching = optimizer.tracks_transfers(device);
     const bool recording = strncmp(pName, "vkCmd", 5) == 0;
     if ((recording && (optimizer.is_enabled() || batching)) ||
-        (batching && command_buffer_lifecycle_proc(pName))) {
+        (batching && (command_buffer_lifecycle_proc(pName) || transfer_memory_proc(pName)))) {
         if (auto tracked = lookup_layer_proc(pName, true))
             return tracked;
     }
@@ -530,7 +539,7 @@ VK_LAYER_EXPORT PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice devic
 }
 
 namespace vkfix {
-void configure_legacy_transfer_batching(VkDevice device) {
+void configure_legacy_transfer_batching(VkPhysicalDevice physical, VkDevice device) {
     auto& optimizer = TBDRBarrierOptimizer::get();
     if (!optimizer.is_enabled()) return;
     auto& manager = LayerManager::get();
@@ -547,7 +556,12 @@ void configure_legacy_transfer_batching(VkDevice device) {
         LOGI("Transfer barrier batching unavailable: %s", blocker);
         return;
     }
-    optimizer.enable_transfer_batching(device);
+    const auto instance = native_instance_for_physical(physical);
+    const auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+        get_real_proc(instance, VK_NULL_HANDLE, "vkGetPhysicalDeviceProperties"));
+    VkPhysicalDeviceProperties properties{};
+    if (query) query(physical, &properties);
+    optimizer.enable_transfer_batching(device, properties.limits.bufferImageGranularity);
     if (optimizer.tracks_transfers(device)) LOGI("Transfer barrier batching enabled");
 }
 }
