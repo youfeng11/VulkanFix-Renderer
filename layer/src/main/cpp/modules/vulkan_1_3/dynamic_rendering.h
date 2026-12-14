@@ -247,7 +247,8 @@ private:
         std::vector<AttachmentDesc> resolveAttachments;
         uint32_t resolveAttachmentCount = 0;
 
-        std::vector<VkAttachmentDescription> native_attachments() const;
+        std::vector<VkAttachmentDescription> native_attachments(std::vector<VkAttachmentReference>& colors,
+            VkAttachmentReference& depth, std::vector<VkAttachmentReference>& resolves) const;
 
         bool operator==(const DynamicRenderPassKey& o) const {
             if (device != o.device || viewMask != o.viewMask || colorAttachmentCount != o.colorAttachmentCount ||
@@ -304,8 +305,7 @@ private:
     };
 
     VkRenderPass continuation_render_pass(VkDevice device, const DynamicRenderPassKey& originalKey,
-        const std::vector<VkAttachmentReference>& colorRefs,
-        const VkAttachmentReference* depthRef, const VkRenderingInfo& rendering);
+        const VkRenderingInfo& rendering);
 
     struct DeviceResources {
         std::vector<VkRenderPass> renderPasses;
