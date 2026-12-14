@@ -430,28 +430,34 @@ void negative_viewport_smoke(Probe &p, VkPhysicalDevice physical, uint32_t famil
     auto destroy_framebuffer = p.dev<PFN_vkDestroyFramebuffer>("vkDestroyFramebuffer");
     require(p.dev<PFN_vkCreateFramebuffer>("vkCreateFramebuffer")(
                 p.device, &framebuffer_ci, nullptr, &framebuffer), "create negative-viewport framebuffer");
-    auto vertex_input_buffer = gpu.buffer(4, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
-    auto indirect_buffer = gpu.buffer(sizeof(VkDrawIndexedIndirectCommand),
-                                       VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+    const float vertex_values[3]{};
+    const auto vertex_input_buffer = gpu.buffer(sizeof vertex_values, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    std::memcpy(vertex_input_buffer.mapped, vertex_values, sizeof vertex_values);
+    VkMappedMemoryRange uploads[3]{};
+    uint32_t upload_count = 0;
+    const auto written = [&](const auto& buffer) {
+        uploads[upload_count++] = {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, buffer.memory, 0, VK_WHOLE_SIZE};
+    };
+    written(vertex_input_buffer);
+    GpuProbe::Buffer index_buffer{};
     if (indexed) {
-        auto *indirect_data = static_cast<VkDrawIndexedIndirectCommand *>(indirect_buffer.mapped);
-        indirect_data->indexCount = 3;
-        indirect_data->instanceCount = 1;
-        indirect_data->firstIndex = 0;
-        indirect_data->vertexOffset = 0;
-        indirect_data->firstInstance = 0;
-    } else {
-        auto *indirect_data = static_cast<VkDrawIndirectCommand *>(indirect_buffer.mapped);
-        indirect_data->vertexCount = 3;
-        indirect_data->instanceCount = 1;
-        indirect_data->firstVertex = 0;
-        indirect_data->firstInstance = 0;
+        const uint16_t indices[]{0, 1, 2};
+        index_buffer = gpu.buffer(sizeof indices, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+        std::memcpy(index_buffer.mapped, indices, sizeof indices);
+        written(index_buffer);
     }
-    auto index_buffer = gpu.buffer(6, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
-    auto *indices = static_cast<uint16_t *>(index_buffer.mapped);
-    indices[0] = 0;
-    indices[1] = 1;
-    indices[2] = 2;
+    GpuProbe::Buffer indirect_buffer{};
+    if (indirect) {
+        const auto upload_command = [&](const auto& command) {
+            indirect_buffer = gpu.buffer(sizeof command, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+            std::memcpy(indirect_buffer.mapped, &command, sizeof command);
+            written(indirect_buffer);
+        };
+        if (indexed) upload_command(VkDrawIndexedIndirectCommand{3, 1, 0, 0, 0});
+        else upload_command(VkDrawIndirectCommand{3, 1, 0, 0});
+    }
+    require(p.dev<PFN_vkFlushMappedMemoryRanges>("vkFlushMappedMemoryRanges")(p.device, upload_count, uploads),
+            "flush negative-viewport input buffers");
     auto output = gpu.buffer(16 * 16 * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     VkClearValue clear{};
     clear.color.float32[0] = 0.0f;
@@ -487,6 +493,9 @@ void negative_viewport_smoke(Probe &p, VkPhysicalDevice physical, uint32_t famil
     uint32_t mode = 4;
     p.dev<PFN_vkCmdPushConstants>("vkCmdPushConstants")(
         cb, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof mode, &mode);
+    if (indexed)
+        p.dev<PFN_vkCmdBindIndexBuffer>("vkCmdBindIndexBuffer")(
+            cb, index_buffer.handle, 0, VK_INDEX_TYPE_UINT16);
     if (indirect) {
         if (indexed)
             p.dev<PFN_vkCmdDrawIndexedIndirect>("vkCmdDrawIndexedIndirect")(
@@ -495,8 +504,6 @@ void negative_viewport_smoke(Probe &p, VkPhysicalDevice physical, uint32_t famil
             p.dev<PFN_vkCmdDrawIndirect>("vkCmdDrawIndirect")(
                 cb, indirect_buffer.handle, 0, 1, sizeof(VkDrawIndirectCommand));
     } else if (indexed) {
-        p.dev<PFN_vkCmdBindIndexBuffer>("vkCmdBindIndexBuffer")(
-            cb, index_buffer.handle, 0, VK_INDEX_TYPE_UINT16);
         p.dev<PFN_vkCmdDrawIndexed>("vkCmdDrawIndexed")(cb, 3, 1, 0, 0, 0);
     } else {
         p.dev<PFN_vkCmdDraw>("vkCmdDraw")(cb, 3, 1, 0, 0);
