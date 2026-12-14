@@ -257,9 +257,9 @@ void BindingCommands::push_template(
 }
 
 void BindingCommands::track_descriptor_binding(VkCommandBuffer cmd, VkPipelineBindPoint point,
-    VkPipelineLayout layout, uint32_t first, uint32_t count) {
+    VkPipelineLayout layout, uint32_t first, uint32_t count, VkDevice device) {
     if (context_.push_module && context_.push_module->is_enabled())
-        context_.push_module->on_cmd_bind_descriptor_sets(cmd, point, layout, first, count);
+        context_.push_module->on_cmd_bind_descriptor_sets(cmd, point, layout, first, count, device);
 }
 
 void BindingCommands::bind_sets(
@@ -267,11 +267,11 @@ void BindingCommands::bind_sets(
     uint32_t count, const VkDescriptorSet *sets, uint32_t dynamic_count, const uint32_t *offsets, PFN_vkCmdBindDescriptorSets replay) {
     if (vkfix::MultiviewCommands::get().bind_descriptors(cmd, point, layout, first, count, sets,
         dynamic_count, offsets, replay)) return;
-    track_descriptor_binding(cmd, point, layout, first, count);
-    VertexStoreEmulator::get().bind_sets(cmd, point, layout, first, count, sets, dynamic_count,
-                                         offsets);
     const auto backend = context_.backend_for_command(context_.owner,cmd);
     const auto device = backend.device;
+    track_descriptor_binding(cmd, point, layout, first, count, device);
+    VertexStoreEmulator::get().bind_sets(cmd, point, layout, first, count, sets, dynamic_count,
+                                         offsets);
     auto real = backend.native->CmdBindDescriptorSets ? backend.native->CmdBindDescriptorSets : context_.proc<PFN_vkCmdBindDescriptorSets>(device,"vkCmdBindDescriptorSets");
     if (real)
         real(cmd, point, layout, first, count, sets, dynamic_count, offsets);
@@ -390,7 +390,7 @@ void BindingCommands::shader_group(VkCommandBuffer cmd, VkPipelineBindPoint poin
     if (fn) fn(cmd, point, pipeline, group);
 }
 
-void BindingCommands::track_sets2(VkCommandBuffer cmd, const VkBindDescriptorSetsInfo *info) {
+void BindingCommands::track_sets2(VkDevice device, VkCommandBuffer cmd, const VkBindDescriptorSetsInfo *info) {
     if (!info)
         return;
     auto &emulator = VertexStoreEmulator::get();
@@ -401,7 +401,7 @@ void BindingCommands::track_sets2(VkCommandBuffer cmd, const VkBindDescriptorSet
                                                                    : VK_SHADER_STAGE_COMPUTE_BIT;
         if (info->stageFlags & mask) {
             track_descriptor_binding(cmd, point, info->layout,
-                info->firstSet, info->descriptorSetCount);
+                info->firstSet, info->descriptorSetCount, device);
             emulator.bind_sets(cmd, point, info->layout, info->firstSet, info->descriptorSetCount,
                                info->pDescriptorSets, info->dynamicOffsetCount,
                                info->pDynamicOffsets);
@@ -420,8 +420,8 @@ static void track_push2(VkCommandBuffer cmd, const VkPushConstantsInfo *info) {
 
 void BindingCommands::bind_sets2(VkCommandBuffer cmd, const VkBindDescriptorSetsInfo* info, const char* name) {
     if (vkfix::MultiviewCommands::get().unsupported(cmd)) return;
-    track_sets2(cmd,info);
     const auto device = context_.device_for_command(context_.owner,cmd);
+    track_sets2(device,cmd,info);
     auto native = context_.proc<PFN_vkCmdBindDescriptorSets2>(device,name);
     if (native) native(cmd,info);
 }

@@ -24,7 +24,8 @@ public:
     void bind_index(VkCommandBuffer, VkBuffer, VkDeviceSize, VkIndexType, PFN_vkCmdBindIndexBuffer replay);
     void bind_sets(VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet*, uint32_t, const uint32_t*, PFN_vkCmdBindDescriptorSets replay);
     void push_constants(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, uint32_t, uint32_t, const void*, PFN_vkCmdPushConstants replay);
-    void track_descriptor_binding(VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, uint32_t, uint32_t);
+    void track_descriptor_binding(VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, uint32_t, uint32_t,
+                                  VkDevice device = VK_NULL_HANDLE);
     void push_descriptors(VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, uint32_t, uint32_t, const VkWriteDescriptorSet*);
     void push_template(VkCommandBuffer, VkDescriptorUpdateTemplate, VkPipelineLayout, uint32_t, const void*, PFN_vkCmdPushDescriptorSetKHR);
     void bind_sets2(VkCommandBuffer, const VkBindDescriptorSetsInfo*, const char* native_name);
@@ -48,7 +49,7 @@ public:
     void stencil_reference(VkCommandBuffer, VkStencilFaceFlags, uint32_t);
     void stencil_write_mask(VkCommandBuffer, VkStencilFaceFlags, uint32_t);
 private:
-    void track_sets2(VkCommandBuffer, const VkBindDescriptorSetsInfo*);
+    void track_sets2(VkDevice, VkCommandBuffer, const VkBindDescriptorSetsInfo*);
     BindingCommandsContext context_;
 };
 }

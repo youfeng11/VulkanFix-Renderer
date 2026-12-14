@@ -521,6 +521,10 @@ VkDescriptorSet PushDescriptorModule::bind_state(CmdPushState &state, VkPipeline
     bool disturb_higher = false;
     for (uint32_t set = first; set < end; ++set) {
         auto& slot = slots[set];
+        // Ordinary sets carry only layout metadata here. The actual bind still
+        // reaches the driver, even when this slot needs no update.
+        if (!snapshot && slot && !slot->snapshot && layout && slot->layout == layout && set < layout->sets.size())
+            continue;
         // An incompatible replacement disturbs every subsequent old binding.
         if (slot) {
             disturb_higher = disturb_higher || !compatible(slot->layout, layout, set);
@@ -541,10 +545,10 @@ VkDescriptorSet PushDescriptorModule::bind_state(CmdPushState &state, VkPipeline
 void PushDescriptorModule::on_cmd_bind_descriptor_sets(VkCommandBuffer cmd,
                                                        VkPipelineBindPoint point,
                                                        VkPipelineLayout handle, uint32_t first,
-                                                       uint32_t count) {
-    auto device = get_device_for_cmd(cmd);
-    if (is_device_native(device) || !count)
-        return;
+                                                       uint32_t count, VkDevice device) {
+    if (!count) return;
+    if (!device) device = get_device_for_cmd(cmd);
+    if (is_device_native(device)) return;
     auto layout = get_layout(device, handle);
     std::lock_guard<std::mutex> lock(m_cmd_mutex);
     auto &state = m_cmd_states[(uint64_t)(uintptr_t)cmd];

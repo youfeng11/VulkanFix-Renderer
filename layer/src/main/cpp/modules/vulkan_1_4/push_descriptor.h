@@ -93,7 +93,7 @@ class PushDescriptorModule : public IVulkanLayerModule {
                                                const VkAllocationCallbacks *) override;
     void on_cmd_bind_descriptor_sets(VkCommandBuffer cmd, VkPipelineBindPoint point,
                                      VkPipelineLayout layout, uint32_t first,
-                                     uint32_t count) override;
+                                     uint32_t count, VkDevice device) override;
     void on_reset_command_pool(VkDevice device, VkCommandPool pool) override;
     void on_destroy_command_pool(VkDevice device, VkCommandPool pool) override;
     VkResult command_recording_error(VkCommandBuffer cmd) override;

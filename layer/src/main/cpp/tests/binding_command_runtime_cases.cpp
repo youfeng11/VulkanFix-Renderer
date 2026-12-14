@@ -80,7 +80,12 @@ struct Observer : IVulkanLayerModule {
         p.valid &= command == p.command && count == 1; strides[0] = 0;
     }
     bool on_cmd_set_viewport(VkCommandBuffer command, uint32_t, uint32_t, const VkViewport*) override { p.valid &= command == p.command; return handle_viewport; }
-    void on_cmd_bind_descriptor_sets(VkCommandBuffer command, VkPipelineBindPoint, VkPipelineLayout, uint32_t, uint32_t) override { ++descriptor_binds; p.valid &= command == p.command; p.events.push_back("track:sets"); }
+    void on_cmd_bind_descriptor_sets(VkCommandBuffer command, VkPipelineBindPoint, VkPipelineLayout,
+                                     uint32_t, uint32_t, VkDevice device) override {
+        ++descriptor_binds;
+        p.valid &= command == p.command && device == p.device;
+        p.events.push_back("track:sets");
+    }
     bool on_cmd_push_descriptor_set(VkCommandBuffer command, VkPipelineBindPoint, VkPipelineLayout, uint32_t, uint32_t, const VkWriteDescriptorSet*) override { p.valid &= command == p.command; return handle_push; }
     bool on_cmd_push_descriptor_set_with_template(VkCommandBuffer command, VkDescriptorUpdateTemplate, VkPipelineLayout, uint32_t, const void*) override { p.valid &= command == p.command; return handle_push; }
 };
@@ -123,8 +128,8 @@ void run_binding_command_runtime_regressions(void (*check)(bool,const char*)) {
         viewport_module.handle_viewport = false; service.set_viewport(p.command,0,1,&vp,nullptr);
         uint32_t dynamic_offset = 48; p.events.clear();
         service.bind_sets(p.command,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,2,1,&set,1,&dynamic_offset,nullptr);
-        check(p.sets == 1 && p.events == std::vector<std::string>{"track:sets","backend","native:sets"} && dynamic_offset == 48,
-            "binding runtime tracks descriptor selection before native binding without changing caller arrays");
+        check(p.sets == 1 && p.events == std::vector<std::string>{"backend","track:sets","native:sets"} && dynamic_offset == 48,
+            "binding runtime shares the device lookup with descriptor tracking and preserves caller arrays");
         uint32_t value = 0x1234abcd;
         service.push_constants(p.command,layout,VK_SHADER_STAGE_VERTEX_BIT,4,4,&value,nullptr);
         service.bind_index(p.command,buffer,32,VK_INDEX_TYPE_UINT16,nullptr);

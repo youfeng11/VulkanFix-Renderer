@@ -239,7 +239,7 @@ public:
     // 10. Descriptor Update Template:
     virtual VkResult command_recording_error(VkCommandBuffer) { return VK_SUCCESS; }
     virtual void on_cmd_bind_descriptor_sets(VkCommandBuffer, VkPipelineBindPoint,
-        VkPipelineLayout, uint32_t, uint32_t) {}
+                                            VkPipelineLayout, uint32_t, uint32_t, VkDevice) {}
     virtual void on_reset_command_pool(VkDevice, VkCommandPool) {}
     virtual void on_destroy_command_pool(VkDevice, VkCommandPool) {}
     virtual void on_post_create_descriptor_update_template(VkDevice,
